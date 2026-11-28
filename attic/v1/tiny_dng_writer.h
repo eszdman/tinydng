@@ -36,6 +36,7 @@ THE SOFTWARE.
 #include <sstream>
 #include <vector>
 #include <cstring>
+#include <cmath>
 
 namespace tinydngwriter {
 
@@ -47,6 +48,8 @@ typedef enum {
   TIFFTAG_COMPRESSION = 259,
   TIFFTAG_PHOTOMETRIC = 262,
   TIFFTAG_IMAGEDESCRIPTION = 270,
+  TIFFTAG_MAKE = 271,
+  TIFFTAG_MODEL = 272,
   TIFFTAG_STRIP_OFFSET = 273,
   TIFFTAG_SAMPLES_PER_PIXEL = 277,
   TIFFTAG_ROWS_PER_STRIP = 278,
@@ -59,6 +62,7 @@ typedef enum {
   TIFFTAG_RESOLUTION_UNIT = 296,
 
   TIFFTAG_SOFTWARE = 305,
+  TIFFTAG_DATETIME = 306,
 
   TIFFTAG_SAMPLEFORMAT = 339,
 
@@ -66,10 +70,21 @@ typedef enum {
   TIFFTAG_CFA_REPEAT_PATTERN_DIM = 33421,
   TIFFTAG_CFA_PATTERN = 33422,
 
+  TIFFTAG_CAMERA_EXPOSURE_TIME = 33434,
+  TIFFTAG_FNUMBER = 33437,
+  TIFFTAG_CAMERA_ISO = 34855,
+  TIFFTAG_FOCAL_LENGTH = 37386,
+
+  // EXIF tags
+  EXIFTAG_EXIFVERSION = 36864,
+  EXIFTAG_APERTUREVALUE = 37378,
+  EXIFTAG_EXPOSUREINDEX = 41493,
+
   TIFFTAG_DNG_VERSION = 50706,
   TIFFTAG_DNG_BACKWARD_VERSION = 50707,
   TIFFTAG_UNIQUE_CAMERA_MODEL = 50708,
   TIFFTAG_CHRROMA_BLUR_RADIUS = 50703,
+  TIFFTAG_LINEARIZATION_TABLE = 50712,
   TIFFTAG_BLACK_LEVEL_REPEAT_DIM = 50713,
   TIFFTAG_BLACK_LEVEL = 50714,
   TIFFTAG_WHITE_LEVEL = 50717,
@@ -83,12 +98,22 @@ typedef enum {
   TIFFTAG_CALIBRATION_ILLUMINANT1 = 50778,
   TIFFTAG_CALIBRATION_ILLUMINANT2 = 50779,
   TIFFTAG_EXTRA_CAMERA_PROFILES = 50933,
-  TIFFTAG_PROFILE_NAME = 50936,
   TIFFTAG_AS_SHOT_PROFILE_NAME = 50934,
+  TIFFTAG_NOISE_PROFILE = 51041,
+  TIFFTAG_PROFILE_NAME = 50936,
   TIFFTAG_DEFAULT_BLACK_RENDER = 51110,
   TIFFTAG_ACTIVE_AREA = 50829,
   TIFFTAG_FORWARD_MATRIX1 = 50964,
-  TIFFTAG_FORWARD_MATRIX2 = 50965
+  TIFFTAG_FORWARD_MATRIX2 = 50965,
+
+  // CinemaDNG specific
+  TIFFTAG_TIMECODE = 51043,
+  TIFFTAG_FPS = 51044,
+
+  // OpCode List tags
+  TIFFTAG_OPCODE_LIST1 = 0xc740,
+  TIFFTAG_OPCODE_LIST2 = 0xc741,
+  TIFFTAG_OPCODE_LIST3 = 0xc742
 } Tag;
 
 // SUBFILETYPE(bit field)
@@ -141,6 +166,59 @@ struct IFDTag {
 };
 // 12 bytes.
 
+// OpCode IDs
+static const int OPCODE_GAIN_MAP = 9;  // Gain map opcode
+
+struct OpCodeItem {
+    unsigned int opcodeid;
+    unsigned char dngversion[4];
+    unsigned int qualityprocessing;
+    unsigned int size_of_bytes;
+};
+
+// GainMap structure for opcode list
+struct GainMap {
+    unsigned int top, left, bottom, right;
+    unsigned int plane, planes;
+    unsigned int row_pitch, col_pitch;
+    unsigned int map_points_v, map_points_h;
+    double map_spacing_v, map_spacing_h;
+    double map_origin_v, map_origin_h;
+    unsigned int map_planes;
+    std::vector<float> pixels; // size = map_points_v * map_points_h * map_planes
+
+    GainMap() {
+        top = left = bottom = right = 0;
+        plane = planes = 0;
+        row_pitch = col_pitch = 0;
+        map_points_v = map_points_h = 0;
+        map_spacing_v = map_spacing_h = 0.0;
+        map_origin_v = map_origin_h = 0.0;
+        map_planes = 0;
+    }
+    GainMap(const float* data, int width, int height, int xmin, int ymin, int xmax, int ymax, int pattern = 2) {
+        top = ymin;
+        left = xmin;
+        bottom = ymax;
+        right = xmax;
+        plane = 0;
+        planes = 1;
+        row_pitch = pattern;
+        col_pitch = pattern;
+        map_points_v = (height > 0) ? static_cast<unsigned int>(height) : 0u;
+        map_points_h = (width > 0) ? static_cast<unsigned int>(width) : 0u;
+        // Camera2/DNG GainMap grid points include both ends of the normalized
+        // [0,1] domain. Match AOSP: spacing = 1 / max(1, N - 1).
+        map_spacing_v = 1.0 / static_cast<double>((height > 1) ? (height - 1) : 1);
+        map_spacing_h = 1.0 / static_cast<double>((width > 1) ? (width - 1) : 1);
+        map_origin_v = 0.0;
+        map_origin_h = 0.0;
+        map_planes = 1;
+        pixels.assign(data, data + width * height);
+    }
+};
+
+
 class DNGImage {
  public:
   DNGImage();
@@ -150,7 +228,7 @@ class DNGImage {
   /// Optional: Explicitly specify endian.
   /// Must be called before calling other Set methods.
   ///
-  void SetBigEndian(bool big_endian);
+  void SetBigEndian(bool dng_swap_to_big_endian);
 
   ///
   /// Default = 0
@@ -171,15 +249,39 @@ class DNGImage {
   bool SetCompression(unsigned short value);
   bool SetSampleFormat(const unsigned int num_samples,
                        const unsigned short *values);
+  bool SetLinearizationTable(const unsigned int num_samples,
+                       const unsigned short *values);
   bool SetXResolution(double value);
   bool SetYResolution(double value);
   bool SetResolutionUnit(const unsigned short value);
+
+  bool SetFrameRate(double value);
+  bool SetTimeCode(unsigned char timecode[8]);
+  bool SetExposureTime(double exposureSecs);
+  bool SetFocalLength(double focalLengthMm);
+  bool SetAperture(double fNumber);
+  bool SetIso(unsigned short iso);
+
+  /// Set EXIF version (e.g., "0230" for EXIF 2.3)
+  bool SetExifVersion(const std::string &version);
 
   ///
   /// Set arbitrary string for image description.
   /// Currently we limit to 1024*1024 chars at max.
   ///
   bool SetImageDescription(const std::string &ascii);
+
+  ///
+  /// Set camera manufacturer name.
+  /// Currently we limit to 1024*1024 chars at max.
+  ///
+  bool SetMake(const std::string &ascii);
+
+  ///
+  /// Set camera model name.
+  /// Currently we limit to 1024*1024 chars at max.
+  ///
+  bool SetModel(const std::string &ascii);
 
   ///
   /// Set arbitrary string for unique camera model name (not localized!).
@@ -192,6 +294,11 @@ class DNGImage {
   /// Currently we limit to 4095 chars at max.
   ///
   bool SetSoftware(const std::string &ascii);
+
+  ///
+  /// Set date and time (format: "YYYY:MM:DD HH:MM:SS").
+  ///
+  bool SetDateTime(const std::string &datetime);
 
   bool SetActiveArea(const unsigned int values[4]);
 
@@ -242,6 +349,12 @@ class DNGImage {
   /// Specify the the selected white balance at time of capture, encoded as x-y chromaticity coordinates.
   bool SetAsShotWhiteXY(const double x, const double y);
 
+  /// Specify noise profile as pairs of (scale, offset) values for each color plane.
+  /// noise_values should contain 2 * num_planes values: scale0, offset0, scale1, offset1, ...
+  bool SetNoiseProfile(const unsigned int num_planes, const double *noise_values);
+
+  bool SetGainMap(std::vector<GainMap> &gain_maps);
+
   /// Set image data with packing (take 16-bit values and pack them to input_bpp values).
   bool SetImageDataPacked(const unsigned short *input_buffer, const int input_count, const unsigned int input_bpp, bool big_endian);
 
@@ -277,9 +390,11 @@ class DNGImage {
   std::string Error() const { return err_; }
 
  private:
+  int dng_version_;
   std::ostringstream data_os_;
   bool swap_endian_;
   bool dng_big_endian_;
+  bool dng_swap_to_big_endian_;
   unsigned short num_fields_;
   unsigned int samples_per_pixels_;
   std::vector<unsigned short> bits_per_samples_;
@@ -315,9 +430,16 @@ class DNGWriter {
   /// Returns true upon success.
   bool WriteToFile(const char *filename, std::string *err) const;
 
- private:
+  /// Write DNG to memory.
+  /// Returns allocated memory pointer. Caller is responsible for freeing the memory using free().
+  /// Return error string to `err` when WriteToMemory() returns nullptr.
+  /// Sets `size` to the size of allocated memory upon success.
+  /// Returns nullptr upon failure.
+  void* WriteToMemory(size_t *size, std::string *err, size_t* strip_offset = nullptr) const;
+private:
   bool swap_endian_;
   bool dng_big_endian_;  // Endianness of DNG file.
+  bool dng_swap_to_big_endian_;  // Swap to big endian when writing DNG file.
 
   std::vector<const DNGImage *> images_;
 };
@@ -452,12 +574,12 @@ typedef struct _lje {
   uint8_t *encoded;
   int encodedWritten;
   int encodedLength;
-  int hist[17];  // SSSS frequency histogram
-  int bits[17];
-  int huffval[17];
-  u16 huffenc[17];
-  u16 huffbits[17];
-  int huffsym[17];
+  int hist[18]; // SSSS frequency histogram
+  int bits[18];
+  int huffval[18];
+  u16 huffenc[18];
+  u16 huffbits[18];
+  int huffsym[18];
 } lje;
 
 int frequencyScan(lje *self) {
@@ -478,7 +600,7 @@ int frequencyScan(lje *self) {
   int maxval = (1 << self->bitdepth);
   while (pixcount--) {
     uint16_t p = *pixel;
-    if (self->delinearize) {
+    if (self->delinearize != nullptr) {
       if (p >= self->delinearizeLength) {
         free(rowcache);
         return LJ92_ERROR_TOO_WIDE;
@@ -500,17 +622,20 @@ int frequencyScan(lje *self) {
     else
       Px = rows[0][col] + ((rows[1][col - 1] - rows[0][col - 1]) >> 1);
     diff = rows[1][col] - Px;
-    int ssss = 32 - clz32(abs(diff));
-    if (diff == 0) ssss = 0;
+    //diff = diff%65536;
+    //int ssss = 32 - __builtin_clz(abs(diff));
+    //if (diff == 0) ssss = 0;
+    // DNG 1.1.0+ upgrade
+    const int half = 1 << (self->bitdepth - 1);
+    const unsigned full_mask = (1U << self->bitdepth) - 1U;
+    diff = (int)(((unsigned)diff + (unsigned)half) & full_mask) - half;
+    int ssss = (diff == 0) ? 0 : (32 - __builtin_clz(abs(diff)));
     self->hist[ssss]++;
     // printf("%d %d %d %d %d %d\n",col,row,p,Px,diff,ssss);
     pixel++;
     scan--;
     col++;
-    if (scan == 0) {
-      pixel += self->skipLength;
-      scan = self->readLength;
-    }
+    if (scan==0) { pixel += self->skipLength; scan = self->readLength; }
     if (col == self->width) {
       uint16_t *tmprow = rows[1];
       rows[1] = rows[0];
@@ -598,9 +723,39 @@ void createEncodeTable(lje *self) {
     }
   }
 #ifdef DEBUG
-  for (int i = 0; i < 17; i++) {
+  for (int i = 0; i < 18; i++) {
     printf("bits:%d,%d,%d\n", i, bits[i], codesize[i]);
   }
+#endif
+  //adjust bits, this step is a must to remove a code with all ones
+  //and fix bug of overriding SSSS-0 category with the code with all ones.
+  int I = 17;
+  while(1) {
+      if(bits[I] > 0) {
+          int J = I - 1;
+          do {
+              J = J - 1;
+          } while(bits[J] <= 0);
+          bits[I] = bits[I] - 2;
+          bits[I - 1] = bits[I - 1] + 1;
+          bits[J + 1] = bits[J + 1] + 2;
+          bits[J] = bits [J] - 1;
+      } else {
+          I = I - 1;
+          if(I != 16) {
+              continue;
+          }
+          while(bits[I] == 0) {
+              I = I - 1;
+          }
+          bits[I] = bits[I] - 1;
+          break;
+      }
+  }
+#ifdef DEBUG
+  for (int i=0;i<18;i++) {
+printf("Adjusted bits:%d,%d,%d\n",i,bits[i],codesize[i]);
+}
 #endif
   int *huffval = self->huffval;
   int i = 1;
@@ -618,7 +773,7 @@ void createEncodeTable(lje *self) {
     i++;
   }
 #ifdef DEBUG
-  for (i = 0; i < 17; i++) {
+  for (i = 0; i < 18; i++) {
     printf("i=%d,huffval[i]=%x\n", i, huffval[i]);
   }
 #endif
@@ -663,13 +818,12 @@ void createEncodeTable(lje *self) {
     i += (1 << (maxbits - bitsused));
     rv = 1 << (maxbits - bitsused);
   }
-  for (i = 0; i < 17; i++) {
+  for (i = 0; i < 18; i++) {
     if (huffbits[i] > 0) {
       huffsym[huffval[i]] = i;
     }
 #ifdef DEBUG
-    printf("huffval[%d]=%d,huffenc[%d]=%x,bits=%d\n", i, huffval[i], i,
-           huffenc[i], huffbits[i]);
+      printf("huffval[%d]=%d,huffenc[%d]=%x,bits=%d\n",i,huffval[i],i,huffenc[i],huffbits[i]);
 #endif
     if (huffbits[i] > 0) {
       huffsym[huffval[i]] = i;
@@ -761,7 +915,7 @@ void writeBody(lje *self) {
   uint8_t nextbits = 8;
   while (pixcount--) {
     uint16_t p = *pixel;
-    if (self->delinearize) p = self->delinearize[p];
+    if (self->delinearize != NULL) p = self->delinearize[p];
     rows[1][col] = p;
 
     if ((row == 0) && (col == 0))
@@ -773,9 +927,14 @@ void writeBody(lje *self) {
     else
       Px = rows[0][col] + ((rows[1][col - 1] - rows[0][col - 1]) >> 1);
     diff = rows[1][col] - Px;
-    int ssss = 32 - clz32(abs(diff));
-    if (diff == 0) ssss = 0;
-    // printf("%d %d %d %d %d\n",col,row,Px,diff,ssss);
+    //diff = diff%65536;
+    //int ssss = 32 - __builtin_clz(abs(diff));
+    //if (diff == 0) ssss = 0;
+    // DNG 1.1.0+ upgrade
+    const int half = 1 << (self->bitdepth - 1);
+    const unsigned full_mask = (1U << self->bitdepth) - 1U;
+    diff = (int)(((unsigned)diff + (unsigned)half) & full_mask) - half;
+    int ssss = (diff == 0) ? 0 : (32 - __builtin_clz(abs(diff)));
 
     // Write the huffman code for the ssss value
     int huffcode = self->huffsym[ssss];
@@ -1029,10 +1188,10 @@ static int DoubleToRational(double x, double *numerator, double *denominator) {
 }
 
 static inline bool IsBigEndian() {
-  unsigned int i = 0x01020304;
-  char c[4];
-  memcpy(c, &i, 4);
-  return (c[0] == 1);
+  const int value = 0x01;
+  const void * address = static_cast<const void *>(&value);
+  const unsigned char * least_significant_address = static_cast<const unsigned char *>(address);
+  return !(*least_significant_address == 0x01);
 }
 
 static void swap2(unsigned short *val) {
@@ -1095,10 +1254,64 @@ static void Write4(const unsigned int c, std::ostringstream *out,
   out->write(reinterpret_cast<const char *>(&value), 4);
 }
 
+static void WriteOpCodeItem(const OpCodeItem &opcode_item, std::ostringstream *out, bool swap_endian = false) {
+  Write4(opcode_item.opcodeid, out, swap_endian);
+  // DNG opcode versions are four literal bytes (e.g. 01 03 00 00 for
+  // version 1.3.0.0), not a host-native integer. Never endian-swap them.
+  out->write(reinterpret_cast<const char *>(opcode_item.dngversion), 4);
+  Write4(opcode_item.qualityprocessing, out, swap_endian);
+  Write4(opcode_item.size_of_bytes, out, swap_endian);
+}
+
+static void WriteGainMap(const GainMap &gain_map, std::ostringstream *out, bool swap_endian = false) {
+  // DNG GainMap area ordering is Top, Left, Bottom, Right.
+  Write4(gain_map.top, out, swap_endian);
+  Write4(gain_map.left, out, swap_endian);
+  Write4(gain_map.bottom, out, swap_endian);
+  Write4(gain_map.right, out, swap_endian);
+
+  Write4(gain_map.plane, out, swap_endian);
+  Write4(gain_map.planes, out, swap_endian);
+  Write4(gain_map.row_pitch, out, swap_endian);
+  Write4(gain_map.col_pitch, out, swap_endian);
+  Write4(gain_map.map_points_v, out, swap_endian);
+  Write4(gain_map.map_points_h, out, swap_endian);
+
+  // Write double values as binary data (8 bytes each)
+  double spacing_v = gain_map.map_spacing_v;
+  double spacing_h = gain_map.map_spacing_h;
+  double origin_v = gain_map.map_origin_v;
+  double origin_h = gain_map.map_origin_h;
+
+  if (swap_endian) {
+    swap8(reinterpret_cast<uint64_t*>(&spacing_v));
+    swap8(reinterpret_cast<uint64_t*>(&spacing_h));
+    swap8(reinterpret_cast<uint64_t*>(&origin_v));
+    swap8(reinterpret_cast<uint64_t*>(&origin_h));
+  }
+
+  out->write(reinterpret_cast<const char*>(&spacing_v), sizeof(double));
+  out->write(reinterpret_cast<const char*>(&spacing_h), sizeof(double));
+  out->write(reinterpret_cast<const char*>(&origin_v), sizeof(double));
+  out->write(reinterpret_cast<const char*>(&origin_h), sizeof(double));
+
+  Write4(gain_map.map_planes, out, swap_endian);
+  for (size_t i = 0; i < gain_map.pixels.size(); i++) {
+      // A malformed HAL sample must not poison the entire flat-field map.
+      // A gain of 1.0 is the neutral lens-shading correction.
+      float val = std::isfinite(gain_map.pixels[i]) ? gain_map.pixels[i] : 1.0f;
+      if (swap_endian) {
+          swap4(reinterpret_cast<uint32_t*>(&val));
+      }
+      out->write(reinterpret_cast<const char*>(&val), sizeof(float));
+  }
+  //out->write(reinterpret_cast<const char *>(gain_map.pixels.data()), gain_map.pixels.size() * sizeof(float));
+}
+
 static bool WriteTIFFTag(const unsigned short tag, const unsigned short type,
                          const unsigned int count, const unsigned char *data,
                          std::vector<IFDTag> *tags_out,
-                         std::ostringstream *data_out) {
+                         std::ostringstream *data_out, bool swap_endian = false) {
   assert(sizeof(IFDTag) ==
          12);  // FIXME(syoyo): Use static_assert for C++11 compiler
 
@@ -1134,9 +1347,15 @@ static bool WriteTIFFTag(const unsigned short tag, const unsigned short type,
       memcpy(&(ifd.offset_or_value), &value, sizeof(unsigned char));
     } else if (len == 2) {
       unsigned short value = *(reinterpret_cast<const unsigned short *>(data));
+      if (swap_endian) {
+        swap2(&value);
+      }
       memcpy(&(ifd.offset_or_value), &value, sizeof(unsigned short));
     } else if (len == 4) {
       unsigned int value = *(reinterpret_cast<const unsigned int *>(data));
+      if (swap_endian) {
+        swap4(&value);
+      }
       ifd.offset_or_value = value;
     } else {
       assert(0);
@@ -1168,17 +1387,30 @@ static bool WriteTIFFVersionHeader(std::ostringstream *out, bool big_endian) {
 }
 
 DNGImage::DNGImage()
-    : dng_big_endian_(true),
+    : dng_swap_to_big_endian_(true),
       num_fields_(0),
+      dng_version_(0),
       samples_per_pixels_(0),
       data_strip_offset_{0},
       data_strip_bytes_{0} {
-  swap_endian_ = (IsBigEndian() != dng_big_endian_);
+  if (dng_swap_to_big_endian_) {
+    swap_endian_ = !IsBigEndian();
+    dng_big_endian_ = true;
+  } else {
+    swap_endian_ = false;
+    dng_big_endian_ = IsBigEndian();
+  }
 }
 
-void DNGImage::SetBigEndian(bool big_endian) {
-  dng_big_endian_ = big_endian;
-  swap_endian_ = (IsBigEndian() != dng_big_endian_);
+void DNGImage::SetBigEndian(bool swap_to_big_endian) {
+  dng_swap_to_big_endian_ = swap_to_big_endian;
+  if (dng_swap_to_big_endian_) {
+    swap_endian_ = !IsBigEndian();
+    dng_big_endian_ = true;
+  } else {
+    swap_endian_ = false;
+    dng_big_endian_ = IsBigEndian();
+  }
 }
 
 bool DNGImage::SetSubfileType(bool reduced_image, bool page, bool mask) {
@@ -1322,11 +1554,6 @@ bool DNGImage::SetBitsPerSample(const unsigned int num_samples,
     }
 
     vs[i] = values[i];
-
-    // TODO(syoyo): Swap values when writing IFD tag, not here.
-    if (swap_endian_) {
-      swap2(&vs[i]);
-    }
   }
 
   unsigned int count = num_samples;
@@ -1443,11 +1670,6 @@ bool DNGImage::SetSampleFormat(const unsigned int num_samples,
     }
 
     vs[i] = values[i];
-
-    // TODO(syoyo): Swap values when writing IFD tag, not here.
-    if (swap_endian_) {
-      swap2(&vs[i]);
-    }
   }
 
   unsigned int count = num_samples;
@@ -1455,6 +1677,31 @@ bool DNGImage::SetSampleFormat(const unsigned int num_samples,
   bool ret = WriteTIFFTag(static_cast<unsigned short>(TIFFTAG_SAMPLEFORMAT),
                           TIFF_SHORT, count,
                           reinterpret_cast<const unsigned char *>(vs.data()),
+                          &ifd_tags_, &data_os_);
+
+  if (!ret) {
+    return false;
+  }
+
+  num_fields_++;
+  return true;
+}
+
+
+bool DNGImage::SetLinearizationTable(const unsigned int num_samples,
+                               const unsigned short *values) {
+  // `SetSamplesPerPixel()` must be called in advance
+  if ((num_samples > 0)) {
+    // OK
+  } else {
+    err_ += "Linearization table size must be greater than 0\n";
+    return false;
+  }
+  unsigned int count = num_samples;
+
+  bool ret = WriteTIFFTag(static_cast<unsigned short>(TIFFTAG_LINEARIZATION_TABLE),
+                          TIFF_SHORT, count,
+                          reinterpret_cast<const unsigned char *>(values),
                           &ifd_tags_, &data_os_);
 
   if (!ret) {
@@ -1524,12 +1771,6 @@ bool DNGImage::SetBlackLevelRational(unsigned int num_samples,
 
     vs[2 * i + 0] = static_cast<unsigned int>(numerator);
     vs[2 * i + 1] = static_cast<unsigned int>(denominator);
-
-    // TODO(syoyo): Swap rational value(8 bytes) when writing IFD tag, not here.
-    if (swap_endian_) {
-      swap4(&vs[2 * i + 0]);
-      swap4(&vs[2 * i + 1]);
-    }
   }
 
   unsigned int count = num_samples;
@@ -1567,12 +1808,6 @@ bool DNGImage::SetWhiteLevelRational(unsigned int num_samples,
 
     vs[2 * i + 0] = static_cast<unsigned int>(numerator);
     vs[2 * i + 1] = static_cast<unsigned int>(denominator);
-
-    // TODO(syoyo): Swap rational value(8 bytes) when writing IFD tag, not here.
-    if (swap_endian_) {
-      swap4(&vs[2 * i + 0]);
-      swap4(&vs[2 * i + 1]);
-    }
   }
 
   unsigned int count = num_samples;
@@ -1601,12 +1836,6 @@ bool DNGImage::SetXResolution(const double value) {
   data[0] = static_cast<unsigned int>(numerator);
   data[1] = static_cast<unsigned int>(denominator);
 
-  // TODO(syoyo): Swap rational value(8 bytes) when writing IFD tag, not here.
-  if (swap_endian_) {
-    swap4(&data[0]);
-    swap4(&data[1]);
-  }
-
   bool ret = WriteTIFFTag(
       static_cast<unsigned short>(TIFFTAG_XRESOLUTION), TIFF_RATIONAL, 1,
       reinterpret_cast<const unsigned char *>(data), &ifd_tags_, &data_os_);
@@ -1629,12 +1858,6 @@ bool DNGImage::SetYResolution(const double value) {
   unsigned int data[2];
   data[0] = static_cast<unsigned int>(numerator);
   data[1] = static_cast<unsigned int>(denominator);
-
-  // TODO(syoyo): Swap rational value(8 bytes) when writing IFD tag, not here.
-  if (swap_endian_) {
-    swap4(&data[0]);
-    swap4(&data[1]);
-  }
 
   bool ret = WriteTIFFTag(
       static_cast<unsigned short>(TIFFTAG_YRESOLUTION), TIFF_RATIONAL, 1,
@@ -1671,6 +1894,149 @@ bool DNGImage::SetResolutionUnit(const unsigned short value) {
   return true;
 }
 
+bool DNGImage::SetFrameRate(double value) {
+  double numerator, denominator;
+  if (DoubleToRational(value, &numerator, &denominator) != 0) {
+    // Couldn't represent fp value as integer rational value.
+    return false;
+  }
+
+  unsigned int data[2];
+  data[0] = static_cast<unsigned int>(numerator);
+  data[1] = static_cast<unsigned int>(denominator);
+
+  bool ret = WriteTIFFTag(
+     static_cast<unsigned short>(TIFFTAG_FPS), TIFF_RATIONAL, 1,
+      reinterpret_cast<const unsigned char *>(data), &ifd_tags_, &data_os_);
+
+  if (!ret) {
+    return false;
+  }
+
+  num_fields_++;
+  return true;
+}
+
+bool DNGImage::SetTimeCode(unsigned char timecode[8]) {
+  bool ret = WriteTIFFTag(
+      static_cast<unsigned short>(TIFFTAG_TIMECODE), TIFF_BYTE, 8,
+      reinterpret_cast<const unsigned char *>(timecode),
+      &ifd_tags_, &data_os_);
+
+  if (!ret) {
+    return false;
+  }
+
+  num_fields_++;
+  return true;
+}
+
+bool DNGImage::SetExposureTime(double exposureSecs) {
+  double numerator, denominator;
+  if (DoubleToRational(exposureSecs, &numerator, &denominator) != 0) {
+    // Couldn't represent fp value as integer rational value.
+    return false;
+  }
+
+  unsigned int data[2];
+  data[0] = static_cast<unsigned int>(numerator);
+  data[1] = static_cast<unsigned int>(denominator);
+
+  bool ret = WriteTIFFTag(
+      static_cast<unsigned short>(TIFFTAG_CAMERA_EXPOSURE_TIME), TIFF_RATIONAL, 1,
+      reinterpret_cast<const unsigned char *>(data), &ifd_tags_, &data_os_);
+
+  if (!ret) {
+    return false;
+  }
+
+  num_fields_++;
+  return true;
+}
+
+bool DNGImage::SetIso(unsigned short iso) {
+  unsigned int count = 1;
+
+  // Write ISO Speed Ratings (TIFF 34855, same as EXIF ISOSpeedRatings)
+  bool ret = WriteTIFFTag(
+      static_cast<unsigned short>(TIFFTAG_CAMERA_ISO), TIFF_SHORT, count,
+      reinterpret_cast<const unsigned char *>(&iso), &ifd_tags_, &data_os_);
+
+  if (!ret) {
+    return false;
+  }
+  num_fields_++;
+
+  return true;
+}
+
+bool DNGImage::SetExifVersion(const std::string &version) {
+  if (version.length() != 4) {
+    err_ += "EXIF version must be exactly 4 characters (e.g., \"0230\").\n";
+    return false;
+  }
+
+  bool ret = WriteTIFFTag(
+      static_cast<unsigned short>(EXIFTAG_EXIFVERSION), TIFF_UNDEFINED, 4,
+      reinterpret_cast<const unsigned char *>(version.c_str()), &ifd_tags_, &data_os_);
+
+  if (!ret) {
+    err_ += "Failed to write EXIF version tag.\n";
+    return false;
+  }
+
+  num_fields_++;
+  return true;
+}
+
+bool DNGImage::SetFocalLength(double focalLengthMm) {
+  double numerator, denominator;
+  if (DoubleToRational(focalLengthMm, &numerator, &denominator) != 0) {
+    // Couldn't represent fp value as integer rational value.
+    return false;
+  }
+
+  unsigned int data[2];
+  data[0] = static_cast<unsigned int>(numerator);
+  data[1] = static_cast<unsigned int>(denominator);
+
+  // Write FocalLength tag (TIFF 37386, same as EXIF FocalLength)
+  bool ret = WriteTIFFTag(
+      static_cast<unsigned short>(TIFFTAG_FOCAL_LENGTH), TIFF_RATIONAL, 1,
+      reinterpret_cast<const unsigned char *>(data), &ifd_tags_, &data_os_);
+
+  if (!ret) {
+    return false;
+  }
+
+  num_fields_++;
+  return true;
+}
+
+bool DNGImage::SetAperture(double fNumber) {
+  double numerator, denominator;
+  if (DoubleToRational(fNumber, &numerator, &denominator) != 0) {
+    // Couldn't represent fp value as integer rational value.
+    return false;
+  }
+
+  unsigned int data[2];
+  data[0] = static_cast<unsigned int>(numerator);
+  data[1] = static_cast<unsigned int>(denominator);
+
+  // Write F-Number tag
+  bool ret = WriteTIFFTag(
+      static_cast<unsigned short>(TIFFTAG_FNUMBER), TIFF_RATIONAL, 1,
+      reinterpret_cast<const unsigned char *>(data), &ifd_tags_, &data_os_);
+
+  if (!ret) {
+    return false;
+  }
+  num_fields_++;
+
+  return true;
+}
+
 bool DNGImage::SetImageDescription(const std::string &ascii) {
   unsigned int count =
       static_cast<unsigned int>(ascii.length() + 1);  // +1 for '\0'
@@ -1691,6 +2057,66 @@ bool DNGImage::SetImageDescription(const std::string &ascii) {
                           &ifd_tags_, &data_os_);
 
   if (!ret) {
+    return false;
+  }
+
+  num_fields_++;
+  return true;
+}
+
+bool DNGImage::SetMake(const std::string &ascii) {
+  unsigned int count =
+      static_cast<unsigned int>(ascii.length() + 1);  // +1 for '\0'
+
+  if (count < 2) {
+    // empty string
+    err_ += "Make string cannot be empty.\n";
+    return false;
+  }
+
+  if (count > (1024 * 1024)) {
+    // too large
+    err_ += "Make string is too large.\n";
+    return false;
+  }
+
+  bool ret = WriteTIFFTag(static_cast<unsigned short>(TIFFTAG_MAKE),
+                          TIFF_ASCII, count,
+                          reinterpret_cast<const unsigned char *>(ascii.data()),
+                          &ifd_tags_, &data_os_);
+
+  if (!ret) {
+    err_ += "Failed to write Make tag.\n";
+    return false;
+  }
+
+  num_fields_++;
+  return true;
+}
+
+bool DNGImage::SetModel(const std::string &ascii) {
+  unsigned int count =
+      static_cast<unsigned int>(ascii.length() + 1);  // +1 for '\0'
+
+  if (count < 2) {
+    // empty string
+    err_ += "Model string cannot be empty.\n";
+    return false;
+  }
+
+  if (count > (1024 * 1024)) {
+    // too large
+    err_ += "Model string is too large.\n";
+    return false;
+  }
+
+  bool ret = WriteTIFFTag(static_cast<unsigned short>(TIFFTAG_MODEL),
+                          TIFF_ASCII, count,
+                          reinterpret_cast<const unsigned char *>(ascii.data()),
+                          &ifd_tags_, &data_os_);
+
+  if (!ret) {
+    err_ += "Failed to write Model tag.\n";
     return false;
   }
 
@@ -1752,6 +2178,43 @@ bool DNGImage::SetSoftware(const std::string &ascii) {
   return true;
 }
 
+bool DNGImage::SetDateTime(const std::string &datetime) {
+  unsigned int count =
+          static_cast<unsigned int>(datetime.length() + 1);  // +1 for '\0'
+
+  if (count < 2) {
+    // empty string
+    err_ += "DateTime string cannot be empty.\n";
+    return false;
+  }
+
+  // Standard TIFF DateTime format is "YYYY:MM:DD HH:MM:SS" (19 characters + null terminator = 20)
+  if (datetime.length() != 19) {
+    err_ += "DateTime must be in format \"YYYY:MM:DD HH:MM:SS\" (19 characters).\n";
+    return false;
+  }
+
+  // Basic format validation
+  if (datetime[4] != ':' || datetime[7] != ':' || datetime[10] != ' ' ||
+    datetime[13] != ':' || datetime[16] != ':') {
+    err_ += "DateTime format invalid. Expected \"YYYY:MM:DD HH:MM:SS\".\n";
+    return false;
+  }
+
+  bool ret = WriteTIFFTag(static_cast<unsigned short>(TIFFTAG_DATETIME),
+                          TIFF_ASCII, count,
+                          reinterpret_cast<const unsigned char *>(datetime.data()),
+                          &ifd_tags_, &data_os_);
+
+  if (!ret) {
+    err_ += "Failed to write DateTime tag.\n";
+    return false;
+  }
+
+  num_fields_++;
+  return true;
+}
+
 
 bool DNGImage::SetActiveArea(const unsigned int values[4]) {
   unsigned int count = 4;
@@ -1780,6 +2243,13 @@ bool DNGImage::SetDNGVersion(const unsigned char a,
       reinterpret_cast<const unsigned char *>(data),
       &ifd_tags_, &data_os_);
 
+  // Store a stable host-independent packed value. The old native reinterpret
+  // was alignment/endianness dependent and must never be used for opcode bytes.
+  dng_version_ = (static_cast<int>(a) << 24) |
+                 (static_cast<int>(b) << 16) |
+                 (static_cast<int>(c) << 8)  |
+                  static_cast<int>(d);
+
   if (!ret) {
     return false;
   }
@@ -1790,7 +2260,7 @@ bool DNGImage::SetDNGVersion(const unsigned char a,
 
 bool DNGImage::SetColorMatrix1(const unsigned int plane_count,
                                const double *matrix_values) {
-  std::vector<unsigned int> vs(plane_count * 3 * 2);
+  std::vector<int> vs(plane_count * 3 * 2);
   for (size_t i = 0; i * 2 < vs.size(); i++) {
     double numerator, denominator;
     if (DoubleToRational(matrix_values[i], &numerator, &denominator) != 0) {
@@ -1798,14 +2268,8 @@ bool DNGImage::SetColorMatrix1(const unsigned int plane_count,
       return false;
     }
 
-    vs[2 * i + 0] = static_cast<unsigned int>(numerator);
-    vs[2 * i + 1] = static_cast<unsigned int>(denominator);
-
-    // TODO(syoyo): Swap rational value(8 bytes) when writing IFD tag, not here.
-    if (swap_endian_) {
-      swap4(&vs[2 * i + 0]);
-      swap4(&vs[2 * i + 1]);
-    }
+    vs[2 * i + 0] = static_cast<int>(numerator);
+    vs[2 * i + 1] = static_cast<int>(denominator);
   }
   bool ret = WriteTIFFTag(static_cast<unsigned short>(TIFFTAG_COLOR_MATRIX1),
                           TIFF_SRATIONAL, uint32_t(vs.size() / 2),
@@ -1822,7 +2286,7 @@ bool DNGImage::SetColorMatrix1(const unsigned int plane_count,
 
 bool DNGImage::SetColorMatrix2(const unsigned int plane_count,
                                const double *matrix_values) {
-  std::vector<unsigned int> vs(plane_count * 3 * 2);
+  std::vector<int> vs(plane_count * 3 * 2);
   for (size_t i = 0; i * 2 < vs.size(); i++) {
     double numerator, denominator;
     if (DoubleToRational(matrix_values[i], &numerator, &denominator) != 0) {
@@ -1830,14 +2294,8 @@ bool DNGImage::SetColorMatrix2(const unsigned int plane_count,
       return false;
     }
 
-    vs[2 * i + 0] = static_cast<unsigned int>(numerator);
-    vs[2 * i + 1] = static_cast<unsigned int>(denominator);
-
-    // TODO(syoyo): Swap rational value(8 bytes) when writing IFD tag, not here.
-    if (swap_endian_) {
-      swap4(&vs[2 * i + 0]);
-      swap4(&vs[2 * i + 1]);
-    }
+    vs[2 * i + 0] = static_cast<int>(numerator);
+    vs[2 * i + 1] = static_cast<int>(denominator);
   }
   bool ret = WriteTIFFTag(static_cast<unsigned short>(TIFFTAG_COLOR_MATRIX2),
                           TIFF_SRATIONAL, uint32_t(vs.size() / 2),
@@ -1854,7 +2312,7 @@ bool DNGImage::SetColorMatrix2(const unsigned int plane_count,
 
 bool DNGImage::SetForwardMatrix1(const unsigned int plane_count,
                                  const double *matrix_values) {
-  std::vector<unsigned int> vs(plane_count * 3 * 2);
+  std::vector<int> vs(plane_count * 3 * 2);
   for (size_t i = 0; i * 2 < vs.size(); i++) {
     double numerator, denominator;
     if (DoubleToRational(matrix_values[i], &numerator, &denominator) != 0) {
@@ -1862,14 +2320,8 @@ bool DNGImage::SetForwardMatrix1(const unsigned int plane_count,
       return false;
     }
 
-    vs[2 * i + 0] = static_cast<unsigned int>(numerator);
-    vs[2 * i + 1] = static_cast<unsigned int>(denominator);
-
-    // TODO(syoyo): Swap rational value(8 bytes) when writing IFD tag, not here.
-    if (swap_endian_) {
-      swap4(&vs[2 * i + 0]);
-      swap4(&vs[2 * i + 1]);
-    }
+    vs[2 * i + 0] = static_cast<int>(numerator);
+    vs[2 * i + 1] = static_cast<int>(denominator);
   }
   bool ret = WriteTIFFTag(static_cast<unsigned short>(TIFFTAG_FORWARD_MATRIX1),
                           TIFF_SRATIONAL, uint32_t(vs.size() / 2),
@@ -1886,7 +2338,7 @@ bool DNGImage::SetForwardMatrix1(const unsigned int plane_count,
 
 bool DNGImage::SetForwardMatrix2(const unsigned int plane_count,
                                  const double *matrix_values) {
-  std::vector<unsigned int> vs(plane_count * 3 * 2);
+  std::vector<int> vs(plane_count * 3 * 2);
   for (size_t i = 0; i * 2 < vs.size(); i++) {
     double numerator, denominator;
     if (DoubleToRational(matrix_values[i], &numerator, &denominator) != 0) {
@@ -1894,14 +2346,8 @@ bool DNGImage::SetForwardMatrix2(const unsigned int plane_count,
       return false;
     }
 
-    vs[2 * i + 0] = static_cast<unsigned int>(numerator);
-    vs[2 * i + 1] = static_cast<unsigned int>(denominator);
-
-    // TODO(syoyo): Swap rational value(8 bytes) when writing IFD tag, not here.
-    if (swap_endian_) {
-      swap4(&vs[2 * i + 0]);
-      swap4(&vs[2 * i + 1]);
-    }
+    vs[2 * i + 0] = static_cast<int>(numerator);
+    vs[2 * i + 1] = static_cast<int>(denominator);
   }
   bool ret = WriteTIFFTag(static_cast<unsigned short>(TIFFTAG_FORWARD_MATRIX2),
                           TIFF_SRATIONAL, uint32_t(vs.size() / 2),
@@ -1918,7 +2364,7 @@ bool DNGImage::SetForwardMatrix2(const unsigned int plane_count,
 
 bool DNGImage::SetCameraCalibration1(const unsigned int plane_count,
                                      const double *matrix_values) {
-  std::vector<unsigned int> vs(plane_count * plane_count * 2);
+  std::vector<int> vs(plane_count * plane_count * 2);
   for (size_t i = 0; i * 2 < vs.size(); i++) {
     double numerator, denominator;
     if (DoubleToRational(matrix_values[i], &numerator, &denominator) != 0) {
@@ -1926,14 +2372,8 @@ bool DNGImage::SetCameraCalibration1(const unsigned int plane_count,
       return false;
     }
 
-    vs[2 * i + 0] = static_cast<unsigned int>(numerator);
-    vs[2 * i + 1] = static_cast<unsigned int>(denominator);
-
-    // TODO(syoyo): Swap rational value(8 bytes) when writing IFD tag, not here.
-    if (swap_endian_) {
-      swap4(&vs[2 * i + 0]);
-      swap4(&vs[2 * i + 1]);
-    }
+    vs[2 * i + 0] = static_cast<int>(numerator);
+    vs[2 * i + 1] = static_cast<int>(denominator);
   }
   bool ret = WriteTIFFTag(static_cast<unsigned short>(TIFFTAG_CAMERA_CALIBRATION1),
                           TIFF_SRATIONAL, uint32_t(vs.size() / 2),
@@ -1950,7 +2390,7 @@ bool DNGImage::SetCameraCalibration1(const unsigned int plane_count,
 
 bool DNGImage::SetCameraCalibration2(const unsigned int plane_count,
                                      const double *matrix_values) {
-  std::vector<unsigned int> vs(plane_count * plane_count * 2);
+  std::vector<int> vs(plane_count * plane_count * 2);
   for (size_t i = 0; i * 2 < vs.size(); i++) {
     double numerator, denominator;
     if (DoubleToRational(matrix_values[i], &numerator, &denominator) != 0) {
@@ -1958,14 +2398,8 @@ bool DNGImage::SetCameraCalibration2(const unsigned int plane_count,
       return false;
     }
 
-    vs[2 * i + 0] = static_cast<unsigned int>(numerator);
-    vs[2 * i + 1] = static_cast<unsigned int>(denominator);
-
-    // TODO(syoyo): Swap rational value(8 bytes) when writing IFD tag, not here.
-    if (swap_endian_) {
-      swap4(&vs[2 * i + 0]);
-      swap4(&vs[2 * i + 1]);
-    }
+    vs[2 * i + 0] = static_cast<int>(numerator);
+    vs[2 * i + 1] = static_cast<int>(denominator);
   }
   bool ret = WriteTIFFTag(static_cast<unsigned short>(TIFFTAG_CAMERA_CALIBRATION2),
                           TIFF_SRATIONAL, uint32_t(vs.size() / 2),
@@ -1992,12 +2426,6 @@ bool DNGImage::SetAnalogBalance(const unsigned int plane_count,
 
     vs[2 * i + 0] = static_cast<unsigned int>(numerator);
     vs[2 * i + 1] = static_cast<unsigned int>(denominator);
-
-    // TODO(syoyo): Swap rational value(8 bytes) when writing IFD tag, not here.
-    if (swap_endian_) {
-      swap4(&vs[2 * i + 0]);
-      swap4(&vs[2 * i + 1]);
-    }
   }
   bool ret = WriteTIFFTag(static_cast<unsigned short>(TIFFTAG_ANALOG_BALANCE),
                           TIFF_RATIONAL, uint32_t(vs.size() / 2),
@@ -2105,12 +2533,6 @@ bool DNGImage::SetAsShotNeutral(const unsigned int plane_count,
 
     vs[2 * i + 0] = static_cast<unsigned int>(numerator);
     vs[2 * i + 1] = static_cast<unsigned int>(denominator);
-
-    // TODO(syoyo): Swap rational value(8 bytes) when writing IFD tag, not here.
-    if (swap_endian_) {
-      swap4(&vs[2 * i + 0]);
-      swap4(&vs[2 * i + 1]);
-    }
   }
   bool ret = WriteTIFFTag(static_cast<unsigned short>(TIFFTAG_AS_SHOT_NEUTRAL),
                           TIFF_RATIONAL, uint32_t(vs.size() / 2),
@@ -2137,17 +2559,93 @@ bool DNGImage::SetAsShotWhiteXY(const double x, const double y) {
 
     vs[2 * i + 0] = static_cast<unsigned int>(numerator);
     vs[2 * i + 1] = static_cast<unsigned int>(denominator);
-
-    // TODO(syoyo): Swap rational value(8 bytes) when writing IFD tag, not here.
-    if (swap_endian_) {
-      swap4(&vs[2 * i + 0]);
-      swap4(&vs[2 * i + 1]);
-    }
   }
   bool ret = WriteTIFFTag(static_cast<unsigned short>(TIFFTAG_AS_SHOT_WHITE_XY),
                           TIFF_RATIONAL, uint32_t(vs.size() / 2),
                           reinterpret_cast<const unsigned char *>(vs.data()),
                           &ifd_tags_, &data_os_);
+
+  if (!ret) {
+    return false;
+  }
+
+  num_fields_++;
+  return true;
+}
+
+bool DNGImage::SetNoiseProfile(const unsigned int num_planes, const double *noise_values) {
+  if (num_planes == 0 || noise_values == NULL) {
+    err_ += "Invalid parameters for SetNoiseProfile().\n";
+    return false;
+  }
+
+  // Noise profile contains 2 values (scale, offset) per color plane
+  const unsigned int total_values = num_planes * 2;
+
+  bool ret = WriteTIFFTag(static_cast<unsigned short>(TIFFTAG_NOISE_PROFILE),
+                          TIFF_DOUBLE, total_values,
+                          reinterpret_cast<const unsigned char *>(noise_values),
+                          &ifd_tags_, &data_os_);
+
+  if (!ret) {
+    err_ += "Failed to write noise profile tag.\n";
+    return false;
+  }
+
+  num_fields_++;
+  return true;
+}
+
+bool DNGImage::SetGainMap(std::vector<GainMap> &gain_maps) {
+  if (gain_maps.empty() || dng_version_ == 0) {
+    return false;  // No gain maps to write or dng version not set
+  }
+
+  // Create opcode list structure
+  std::ostringstream opcode_stream;
+
+  // Write number of opcodes (always 1 for gain map)
+  const unsigned int num_opcodes = static_cast<unsigned int>(gain_maps.size());
+  Write4(num_opcodes, &opcode_stream, true);
+
+  for (const auto& gain_map : gain_maps) {
+    // Calculate the size of the gain map data
+    // Size = 10 uint32 fields (40 bytes) + 4 double fields (32 bytes) + 1 uint32 plane count + pixel data
+    const size_t pixel_data_size = gain_map.pixels.size() * sizeof(float);
+    const unsigned int opcode_data_size = static_cast<unsigned int>(
+        11 * sizeof(unsigned int) + 4 * sizeof(double) + pixel_data_size);
+
+    // Create opcode item
+    OpCodeItem opcode_item;
+    opcode_item.opcodeid = OPCODE_GAIN_MAP;
+    // GainMap was introduced in DNG 1.3. AOSP writes the opcode preamble
+    // version as the literal byte sequence {1, 3, 0, 0}, independent of the
+    // containing file's DNGVersion tag.
+    opcode_item.dngversion[0] = 1;
+    opcode_item.dngversion[1] = 3;
+    opcode_item.dngversion[2] = 0;
+    opcode_item.dngversion[3] = 0;
+    opcode_item.qualityprocessing = 1;  // FLAG_OPTIONAL
+    opcode_item.size_of_bytes = opcode_data_size;
+
+    // Write opcode item header
+    WriteOpCodeItem(opcode_item, &opcode_stream, true);
+
+    // Write gain map data
+    WriteGainMap(gain_map, &opcode_stream, true);
+  }
+
+  // Get the opcode data
+  std::string opcode_data = opcode_stream.str();
+
+  // Write as OpCodeList2 tag
+  bool ret = WriteTIFFTag(
+      static_cast<unsigned short>(TIFFTAG_OPCODE_LIST2),
+      TIFF_UNDEFINED,
+      static_cast<unsigned int>(opcode_data.size()),
+      reinterpret_cast<const unsigned char *>(opcode_data.data()),
+      &ifd_tags_,
+      &data_os_);
 
   if (!ret) {
     return false;
@@ -2473,8 +2971,14 @@ bool DNGImage::WriteIFDToStream(const unsigned int data_base_offset,
 
 // -------------------------------------------
 
-DNGWriter::DNGWriter(bool big_endian) : dng_big_endian_(big_endian) {
-  swap_endian_ = (IsBigEndian() != dng_big_endian_);
+DNGWriter::DNGWriter(bool swap_to_big_endian) : dng_swap_to_big_endian_(swap_to_big_endian) {
+  if (dng_swap_to_big_endian_) {
+    swap_endian_ = !IsBigEndian();
+    dng_big_endian_ = true;
+  } else {
+    swap_endian_ = false;
+    dng_big_endian_ = IsBigEndian();
+  }
 }
 
 bool DNGWriter::WriteToFile(const char *filename, std::string *err) const {
@@ -2577,6 +3081,113 @@ bool DNGWriter::WriteToFile(const char *filename, std::string *err) const {
   }
 
   return true;
+}
+
+
+/// Write DNG to memory.
+/// Returns allocated memory pointer. Caller is responsible for freeing the memory using free().
+/// Return error string to `err` when WriteToMemory() returns nullptr.
+/// Sets `size` to the size of allocated memory upon success.
+/// Returns nullptr upon failure.
+void* DNGWriter::WriteToMemory(size_t *size, std::string *err, size_t* strip_offset_out) const {
+  std::ostringstream header;
+  bool ret = WriteTIFFVersionHeader(&header, dng_big_endian_);
+  if (!ret) {
+    if (err) {
+      (*err) = "Failed to write TIFF version header.\n";
+    }
+    return nullptr;
+  }
+
+  if (images_.size() == 0) {
+    if (err) {
+      (*err) = "No image added for writing.\n";
+    }
+    return nullptr;
+  }
+
+  // 1. Compute offset and data size(exclude TIFF header bytes)
+  size_t data_len = 0;
+  size_t strip_offset = 0;
+  std::vector<size_t> data_offset_table;
+  std::vector<size_t> strip_offset_table;
+  for (size_t i = 0; i < images_.size(); i++) {
+    strip_offset = data_len + images_[i]->GetStripOffset();
+    if(strip_offset_out)
+        *strip_offset_out = images_[i]->GetStripOffset();
+    data_offset_table.push_back(data_len);
+    strip_offset_table.push_back(strip_offset);
+    data_len += images_[i]->GetDataSize();
+  }
+
+  // 2. Write offset to ifd table.
+  const unsigned int ifd_offset =
+      kHeaderSize + static_cast<unsigned int>(data_len);
+  Write4(ifd_offset, &header, swap_endian_);
+
+  assert(header.str().length() == 8);
+
+  // 3. Write header
+  std::ostringstream oss;
+  oss.write(header.str().c_str(), static_cast<std::streamsize>(header.str().length()));
+
+  // 4. Write image and meta data
+  // TODO(syoyo): Write IFD first, then image/meta data
+  for (size_t i = 0; i < images_.size(); i++) {
+    bool ok = images_[i]->WriteDataToStream(&oss);
+    if (!ok) {
+      if (err) {
+        std::stringstream ss;
+        ss << "Failed to write data at image[" << i << "]. err = " << images_[i]->Error() << "\n";
+        (*err) += ss.str();
+      }
+      return nullptr;
+    }
+  }
+
+  // 5. Write IFD entries;
+  for (size_t i = 0; i < images_.size(); i++) {
+    bool ok = images_[i]->WriteIFDToStream(
+        static_cast<unsigned int>(data_offset_table[i]),
+        static_cast<unsigned int>(strip_offset_table[i]), &oss);
+    if (!ok) {
+      if (err) {
+        std::stringstream ss;
+        ss << "Failed to write IFD at image[" << i << "]. err = " << images_[i]->Error() << "\n";
+        (*err) += ss.str();
+      }
+      return nullptr;
+    }
+
+    unsigned int next_ifd_offset =
+        static_cast<unsigned int>(oss.tellp()) + sizeof(unsigned int);
+
+    if (i == (images_.size() - 1)) {
+      // Write zero as IFD offset(= end of data)
+      next_ifd_offset = 0;
+    }
+
+    if (swap_endian_) {
+      swap4(&next_ifd_offset);
+    }
+
+    oss.write(reinterpret_cast<const char *>(&next_ifd_offset), 4);
+  }
+
+  // 6. Allocate memory and copy data
+  std::string buffer = oss.str();
+  *size = buffer.size();
+
+  void* memory = malloc(*size);
+  if (memory == nullptr) {
+    if (err) {
+      (*err) = "Failed to allocate memory.\n";
+    }
+    return nullptr;
+  }
+
+  memcpy(memory, buffer.data(), *size);
+  return memory;
 }
 
 #ifdef __clang__
