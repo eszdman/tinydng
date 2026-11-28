@@ -734,6 +734,7 @@ void td_free_image_payload(tinydng_context *ctx, tinydng_image_info *img) {
   td_free_exif(ctx, &img->exif);
   td_ctx_free(ctx, img->raw.profile_name);
   td_ctx_free(ctx, img->raw.semantic_name);
+  td_ctx_free(ctx, img->xmp_packet);
   td_ctx_free(ctx, img->raw.linearization_table);
   if (img->raw.gainmaps) {
     for (i = 0; i < img->raw.gainmap_count; i++) {

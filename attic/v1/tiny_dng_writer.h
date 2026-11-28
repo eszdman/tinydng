@@ -33,6 +33,7 @@ THE SOFTWARE.
 #ifndef TINY_DNG_WRITER_H_
 #define TINY_DNG_WRITER_H_
 
+#include <cstdint>
 #include <sstream>
 #include <vector>
 #include <cstring>
@@ -63,6 +64,7 @@ typedef enum {
 
   TIFFTAG_SOFTWARE = 305,
   TIFFTAG_DATETIME = 306,
+  TIFFTAG_XMLPACKET = 700,
 
   TIFFTAG_SAMPLEFORMAT = 339,
 
@@ -271,6 +273,19 @@ class DNGImage {
   ///
   bool SetImageDescription(const std::string &ascii);
 
+  // Copy a serialized UTF-8 XMP packet verbatim. An empty packet clears tag 700.
+  bool SetXmpPacket(const unsigned char *packet, size_t size) {
+    if (size == 0) {
+      xmp_packet_.clear();
+    } else if (!packet || size > UINT32_MAX) {
+      return false;
+    } else {
+      xmp_packet_.assign(packet, packet + size);
+    }
+    return true;
+  }
+
+
   ///
   /// Set camera manufacturer name.
   /// Currently we limit to 1024*1024 chars at max.
@@ -368,7 +383,10 @@ class DNGImage {
   bool SetCustomFieldLong(const unsigned short tag, const int value);
   bool SetCustomFieldULong(const unsigned short tag, const unsigned int value);
 
-  size_t GetDataSize() const { return data_os_.str().length(); }
+  size_t GetDataSize() const {
+    const size_t packet_bytes = xmp_packet_.size() > 4 ? xmp_packet_.size() : 0;
+    return WordAligned(DataStreamSize()) + WordAligned(packet_bytes);
+  }
 
   size_t GetStripOffset() const { return data_strip_offset_; }
   size_t GetStripBytes() const { return data_strip_bytes_; }
@@ -390,6 +408,11 @@ class DNGImage {
   std::string Error() const { return err_; }
 
  private:
+  std::vector<unsigned char> xmp_packet_;
+  static size_t WordAligned(size_t n) { return n + (n & 1); }
+  size_t DataStreamSize() const {
+    return static_cast<size_t>(data_os_.rdbuf()->pubseekoff(0, std::ios::cur, std::ios::out));
+  }
   int dng_version_;
   std::ostringstream data_os_;
   bool swap_endian_;
@@ -435,6 +458,7 @@ class DNGWriter {
   /// Return error string to `err` when WriteToMemory() returns nullptr.
   /// Sets `size` to the size of allocated memory upon success.
   /// Returns nullptr upon failure.
+  /// strip_offset receives the first image strip offset relative to the 8-byte TIFF header end.
   void* WriteToMemory(size_t *size, std::string *err, size_t* strip_offset = nullptr) const;
 private:
   bool swap_endian_;
@@ -623,13 +647,13 @@ int frequencyScan(lje *self) {
       Px = rows[0][col] + ((rows[1][col - 1] - rows[0][col - 1]) >> 1);
     diff = rows[1][col] - Px;
     //diff = diff%65536;
-    //int ssss = 32 - __builtin_clz(abs(diff));
+    //int ssss = 32 - clz32(abs(diff));
     //if (diff == 0) ssss = 0;
     // DNG 1.1.0+ upgrade
     const int half = 1 << (self->bitdepth - 1);
     const unsigned full_mask = (1U << self->bitdepth) - 1U;
     diff = (int)(((unsigned)diff + (unsigned)half) & full_mask) - half;
-    int ssss = (diff == 0) ? 0 : (32 - __builtin_clz(abs(diff)));
+    int ssss = (diff == 0) ? 0 : (32 - clz32(abs(diff)));
     self->hist[ssss]++;
     // printf("%d %d %d %d %d %d\n",col,row,p,Px,diff,ssss);
     pixel++;
@@ -928,13 +952,13 @@ void writeBody(lje *self) {
       Px = rows[0][col] + ((rows[1][col - 1] - rows[0][col - 1]) >> 1);
     diff = rows[1][col] - Px;
     //diff = diff%65536;
-    //int ssss = 32 - __builtin_clz(abs(diff));
+    //int ssss = 32 - clz32(abs(diff));
     //if (diff == 0) ssss = 0;
     // DNG 1.1.0+ upgrade
     const int half = 1 << (self->bitdepth - 1);
     const unsigned full_mask = (1U << self->bitdepth) - 1U;
     diff = (int)(((unsigned)diff + (unsigned)half) & full_mask) - half;
-    int ssss = (diff == 0) ? 0 : (32 - __builtin_clz(abs(diff)));
+    int ssss = (diff == 0) ? 0 : (32 - clz32(abs(diff)));
 
     // Write the huffman code for the ssss value
     int huffcode = self->huffsym[ssss];
@@ -1901,13 +1925,17 @@ bool DNGImage::SetFrameRate(double value) {
     return false;
   }
 
-  unsigned int data[2];
-  data[0] = static_cast<unsigned int>(numerator);
-  data[1] = static_cast<unsigned int>(denominator);
-
-  bool ret = WriteTIFFTag(
-     static_cast<unsigned short>(TIFFTAG_FPS), TIFF_RATIONAL, 1,
-      reinterpret_cast<const unsigned char *>(data), &ifd_tags_, &data_os_);
+  if (numerator < INT32_MIN || numerator > INT32_MAX ||
+      denominator < 1 || denominator > INT32_MAX) return false;
+  unsigned int data[2] = {static_cast<unsigned int>(static_cast<int32_t>(numerator)),
+                          static_cast<unsigned int>(denominator)};
+  if (swap_endian_) {
+    swap4(&data[0]);
+    swap4(&data[1]);
+  }
+  bool ret = WriteTIFFTag(TIFFTAG_FPS, TIFF_SRATIONAL, 1,
+                          reinterpret_cast<const unsigned char *>(data),
+                          &ifd_tags_, &data_os_);
 
   if (!ret) {
     return false;
@@ -2820,7 +2848,7 @@ static bool IFDComparator(const IFDTag &a, const IFDTag &b) {
 }
 
 bool DNGImage::WriteDataToStream(std::ostream *ofs) const {
-  if ((data_os_.str().length() == 0)) {
+  if (DataStreamSize() == 0) {
     err_ += "Empty IFD data and image data.\n";
     return false;
   }
@@ -2842,7 +2870,7 @@ bool DNGImage::WriteDataToStream(std::ostream *ofs) const {
     return false;
   }
 
-  std::vector<uint8_t> data(data_os_.str().length());
+  std::vector<uint8_t> data(DataStreamSize());
   memcpy(data.data(), data_os_.str().data(), data.size());
 
   if (data_strip_bytes_ == 0) {
@@ -2886,6 +2914,11 @@ bool DNGImage::WriteDataToStream(std::ostream *ofs) const {
   ofs->write(reinterpret_cast<const char *>(data.data()),
              static_cast<std::streamsize>(data.size()));
 
+  if (data.size() & 1) ofs->put(0);
+  if (xmp_packet_.size() > 4) {
+    ofs->write(reinterpret_cast<const char *>(xmp_packet_.data()), xmp_packet_.size());
+    if (xmp_packet_.size() & 1) ofs->put(0);
+  }
   return true;
 }
 
@@ -2911,6 +2944,12 @@ bool DNGImage::WriteIFDToStream(const unsigned int data_base_offset,
     tags.push_back(ifd);
   }
 
+  if (!xmp_packet_.empty()) {
+    tags.push_back({TIFFTAG_XMLPACKET, TIFF_BYTE,
+                    static_cast<unsigned int>(xmp_packet_.size()),
+                    static_cast<unsigned int>(kHeaderSize + WordAligned(DataStreamSize()))});
+  }
+
   // TIFF expects IFD tags are sorted.
   std::sort(tags.begin(), tags.end(), IFDComparator);
 
@@ -2931,7 +2970,11 @@ bool DNGImage::WriteIFDToStream(const unsigned int data_base_offset,
 
       size_t len =
           ifd.count * (typesize_table[(ifd.type) < 14 ? (ifd.type) : 0]);
-      if (len > 4) {
+      if (ifd.tag == TIFFTAG_XMLPACKET && len <= 4) {
+        char bytes[4] = {};
+        memcpy(bytes, xmp_packet_.data(), len);
+        ifd_os.write(bytes, sizeof(bytes));
+      } else if (len > 4) {
         // Store offset value.
         unsigned int ifd_offt = ifd.offset_or_value + data_base_offset;
         Write4(ifd_offt, &ifd_os, swap_endian_);
@@ -3113,8 +3156,6 @@ void* DNGWriter::WriteToMemory(size_t *size, std::string *err, size_t* strip_off
   std::vector<size_t> strip_offset_table;
   for (size_t i = 0; i < images_.size(); i++) {
     strip_offset = data_len + images_[i]->GetStripOffset();
-    if(strip_offset_out)
-        *strip_offset_out = images_[i]->GetStripOffset();
     data_offset_table.push_back(data_len);
     strip_offset_table.push_back(strip_offset);
     data_len += images_[i]->GetDataSize();
@@ -3187,6 +3228,7 @@ void* DNGWriter::WriteToMemory(size_t *size, std::string *err, size_t* strip_off
   }
 
   memcpy(memory, buffer.data(), *size);
+  if (strip_offset_out) *strip_offset_out = strip_offset_table.front();
   return memory;
 }
 

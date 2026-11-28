@@ -228,6 +228,7 @@ size_t td_reals_from_buf(const uint8_t* p, uint16_t type, int big_endian,
 #define TD_TAG_MAKE 271u
 #define TD_TAG_MODEL 272u
 #define TD_TAG_STRIP_OFFSETS 273u
+#define TD_TAG_XML_PACKET 700u
 #define TD_TAG_ORIENTATION 274u
 #define TD_TAG_SAMPLES_PER_PIXEL 277u
 #define TD_TAG_ROWS_PER_STRIP 278u

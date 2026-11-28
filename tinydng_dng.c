@@ -439,6 +439,26 @@ int td_dng_handle_tag(tinydng_context *ctx, const td_reader *r,
   (void)ifd_index;
 
   switch (tag) {
+    case TD_TAG_XML_PACKET: {
+      uint8_t *packet;
+      const uint8_t *view;
+      if (type != TD_TYPE_BYTE || !count || count > SIZE_MAX ||
+          data_off > r->size || count > r->size - data_off) break;
+      packet = (uint8_t *)td_ctx_alloc(ctx, (size_t)count, err);
+      if (!packet) return 0;
+      view = td_bulk_span_view(r, data_off, (size_t)count, packet, (size_t)count);
+      if (!view) {
+        td_ctx_free(ctx, packet);
+        td_set_error(err, TINYDNG_E_IO, TINYDNG_STAGE_IFD, ifd_index, tag,
+                     data_off, "could not read XMP packet");
+        return 0;
+      }
+      if (view != packet) memcpy(packet, view, (size_t)count);
+      td_ctx_free(ctx, img->xmp_packet);
+      img->xmp_packet = packet;
+      img->xmp_size = (size_t)count;
+      break;
+    }
     case TD_TAG_MAKE:
       td_set_ascii(ctx, &img->exif.make, r, data_off, count, err);
       break;

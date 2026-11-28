@@ -1200,6 +1200,11 @@ tinydng_status tinydng_writer_create(tinydng_context *ctx,
     return TINYDNG_E_INVALID_ARG;
   }
   *out = NULL;
+  if (meta->xmp_size && !meta->xmp_packet) {
+    td_set_error(err, TINYDNG_E_INVALID_ARG, TINYDNG_STAGE_WRITE, 0, TD_TAG_XML_PACKET,
+                 0, "missing XMP packet");
+    return TINYDNG_E_INVALID_ARG;
+  }
   spp = meta->samples_per_pixel ? meta->samples_per_pixel : 1u;
   bps = meta->bits_per_sample ? meta->bits_per_sample : 8u;
   sfmt = meta->sample_format ? meta->sample_format : TINYDNG_SAMPLEFORMAT_UINT;
@@ -1350,11 +1355,22 @@ tinydng_status tinydng_writer_create(tinydng_context *ctx,
   w->w.big_endian = be;
   w->w.bigtiff = w->bigtiff;
   w->w.extras_cap = w->bigtiff ? (4u * 1024u * 1024u) : TD_WMAX_EXTRAS;
+  if (!td_safe_add_size(w->w.extras_cap, meta->xmp_size, &w->w.extras_cap)) {
+    td_ctx_free(ctx, w->segs);
+    td_ctx_free(ctx, w);
+    td_set_error(err, TINYDNG_E_BOUNDS, TINYDNG_STAGE_WRITE, 0, TD_TAG_XML_PACKET,
+                 0, "XMP packet size overflow");
+    return TINYDNG_E_BOUNDS;
+  }
   w->w.extras = (uint8_t *)td_ctx_alloc(ctx, w->w.extras_cap, err);
   if (!w->w.extras) {
     td_ctx_free(ctx, w->segs);
     td_ctx_free(ctx, w);
     return TINYDNG_E_OOM;
+  }
+
+  if (meta->xmp_size) {
+    td_add_bytes(&w->w, TD_TAG_XML_PACKET, meta->xmp_packet, meta->xmp_size);
   }
 
   /* --- core TIFF tags --- */

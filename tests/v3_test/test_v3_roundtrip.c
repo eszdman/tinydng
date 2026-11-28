@@ -131,6 +131,9 @@ static int test_dng_metadata(tinydng_context *ctx) {
   wi.data = (const uint8_t *)src;
   wi.data_size = (size_t)W * H * 2;
   wi.cfa = &cfa;
+  static const uint8_t packet[] = "<x:xmpmeta xmlns:x='adobe:ns:meta/'/>";
+  wi.xmp_packet = packet;
+  wi.xmp_size = sizeof(packet) - 1;
   wi.raw = &raw;
   memset(&wo, 0, sizeof(wo));
   wo.as_dng = 1;
@@ -149,6 +152,8 @@ static int test_dng_metadata(tinydng_context *ctx) {
   }
   im = tinydng_image_get(doc, 0);
   CHECK(im && im->width == W && im->height == H, "dng dims");
+  CHECK(im && im->xmp_size == sizeof(packet) - 1 &&
+            memcmp(im->xmp_packet, packet, sizeof(packet) - 1) == 0, "XMP packet");
   CHECK(im && im->compression == TINYDNG_COMPRESSION_LZW, "dng comp=lzw");
   CHECK(im && im->raw.has_dng_version && im->raw.dng_version[1] == 4, "dngver");
   CHECK(im && im->raw.black_level_present && im->raw.black_level[0] == 128,

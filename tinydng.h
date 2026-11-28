@@ -330,6 +330,8 @@ typedef struct tinydng_image_info {
   tinydng_raw_info raw;
   tinydng_field *custom_fields;
   size_t custom_field_count;
+  uint8_t *xmp_packet; /* tag 700, owned by the document, no trailing NUL */
+  size_t xmp_size;
 } tinydng_image_info;
 
 /* ------------------------------------------------------------------ */
@@ -700,6 +702,8 @@ typedef struct tinydng_write_image {
   size_t data_size;
   const tinydng_cfa *cfa;      /* optional */
   const tinydng_raw_info *raw; /* optional DNG metadata */
+  const uint8_t *xmp_packet; /* serialized UTF-8 packet; zero length omits the tag */
+  uint32_t xmp_size;
 } tinydng_write_image;
 
 /* Serialize `img` to an in-memory TIFF/DNG buffer (allocated via ctx;
