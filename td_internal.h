@@ -245,6 +245,15 @@ size_t td_reals_from_buf(const uint8_t* p, uint16_t type, int big_endian,
 #define TD_TAG_JPEG_IF_OFFSET 513u
 #define TD_TAG_JPEG_IF_BYTE_COUNT 514u
 #define TD_TAG_SAMPLE_FORMAT 339u
+#define TD_TAG_GPS_IFD 34853u
+
+/* Fixed-size GPS tags shared by the TIFF reader and writer, in IFD order. */
+typedef struct td_gps_field {
+  uint16_t tag, type, count;
+  size_t offset;
+} td_gps_field;
+extern const td_gps_field td_gps_fields[];
+
 #define TD_TAG_EXIF_IFD 34665u
 #define TD_TAG_EXPOSURE_TIME 33434u
 #define TD_TAG_ISO_SPEED_RATINGS 34855u

@@ -352,6 +352,17 @@ static void test_video_layout(tinydng_context* ctx, int be, int bigtiff) {
   img.bits_per_sample = 10;
   img.data = pixels;
   img.data_size = sizeof(pixels);
+  tinydng_gps_metadata gps = {
+      .latitude_ref = "S",
+      .longitude_ref = "W",
+      .latitude = {{33, 1}, {51, 1}, {21, 2}},
+      .longitude = {{0, 1}, {0, 1}, {0, 1}}, /* zero is a valid coordinate */
+      .altitude_ref = 1,
+      .altitude = {25, 2},
+      .timestamp = {{1, 1}, {2, 1}, {3456, 1000}},
+      .datestamp = "2026:11:28",
+      .horizontal_error = {3, 2}};
+  img.gps = &gps;
   img.video = &video;
   img.xmp_packet = xmp;
   img.xmp_size = sizeof(xmp) - 1;
@@ -374,6 +385,17 @@ static void test_video_layout(tinydng_context* ctx, int be, int bigtiff) {
     CHECK(st == TINYDNG_OK, "video reopen: %s", err.message);
     if (doc) {
       const tinydng_image_info* im = tinydng_image_get(doc, 0);
+      CHECK(im && im->has_gps && im->gps.version[0] == 2 &&
+                im->gps.latitude_ref[0] == 'S' &&
+                im->gps.longitude_ref[0] == 'W' &&
+                im->gps.latitude[2].numerator == 21 &&
+                im->gps.latitude[2].denominator == 2 &&
+                im->gps.longitude[0].denominator == 1 &&
+                im->gps.altitude_ref == 1 && im->gps.altitude.numerator == 25 &&
+                im->gps.timestamp[2].numerator == 3456 &&
+                strcmp(im->gps.datestamp, gps.datestamp) == 0 &&
+                im->gps.horizontal_error.denominator == 2,
+            "GPS directory");
       CHECK(im && im->video.has_timecode && im->video.timecode[0] == 0x23 &&
                 im->video.frame_rate_num == 30000 &&
                 im->video.frame_rate_den == 1001,

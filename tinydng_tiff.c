@@ -643,11 +643,60 @@ static int td_read_scalar_uint16(const td_reader *r, const td_entry *e,
 /* IFD parse                                                          */
 /* ------------------------------------------------------------------ */
 
-/* Parse a metadata-only sub-IFD (e.g. EXIF IFD 34665): route every entry
-   through the DNG/EXIF metadata handler. Best-effort; never recurses. */
-static void td_parse_metadata_ifd(tinydng_context *ctx, const td_reader *r,
-                                  uint64_t off, tinydng_image_info *img,
-                                  uint32_t ifd_index, tinydng_error *err) {
+#define GPS_FIELD(tag, type, count, member) \
+  {tag, TD_TYPE_##type, count, offsetof(tinydng_gps_metadata, member)}
+const td_gps_field td_gps_fields[] = {
+    GPS_FIELD(0, BYTE, 4, version),
+    GPS_FIELD(1, ASCII, 2, latitude_ref),
+    GPS_FIELD(2, RATIONAL, 3, latitude),
+    GPS_FIELD(3, ASCII, 2, longitude_ref),
+    GPS_FIELD(4, RATIONAL, 3, longitude),
+    GPS_FIELD(5, BYTE, 1, altitude_ref),
+    GPS_FIELD(6, RATIONAL, 1, altitude),
+    GPS_FIELD(7, RATIONAL, 3, timestamp),
+    GPS_FIELD(11, RATIONAL, 1, dop),
+    GPS_FIELD(12, ASCII, 2, speed_ref),
+    GPS_FIELD(13, RATIONAL, 1, speed),
+    GPS_FIELD(14, ASCII, 2, track_ref),
+    GPS_FIELD(15, RATIONAL, 1, track),
+    GPS_FIELD(16, ASCII, 2, direction_ref),
+    GPS_FIELD(17, RATIONAL, 1, direction),
+    GPS_FIELD(29, ASCII, 11, datestamp),
+    GPS_FIELD(31, RATIONAL, 1, horizontal_error),
+    {0, 0, 0, 0}};
+#undef GPS_FIELD
+
+static void td_read_gps_field(const td_reader* r, const td_entry* e,
+                              tinydng_gps_metadata* gps) {
+  for (const td_gps_field* f = td_gps_fields; f->type; ++f) {
+    if (e->tag != f->tag || e->type != f->type || e->count != f->count)
+      continue;
+    uint8_t scratch[24]; /* largest field is RATIONAL[3] */
+    size_t bytes = f->count * e->type_size;
+    const uint8_t* src = td_io_view(r->io, r->size, e->data_off, bytes, scratch,
+                                    sizeof(scratch));
+    if (!src) return;
+    uint8_t* dst = (uint8_t*)gps + f->offset;
+    if (f->type == TD_TYPE_RATIONAL) {
+      tinydng_urational values[3];
+      for (size_t j = 0; j < f->count; ++j) {
+        values[j].numerator = td_u32_from_buf(src + 8 * j, r->big_endian);
+        values[j].denominator = td_u32_from_buf(src + 8 * j + 4, r->big_endian);
+        if (!values[j].denominator) return;
+      }
+      memcpy(dst, values, f->count * sizeof(values[0]));
+    } else if (f->type != TD_TYPE_ASCII || src[bytes - 1] == 0) {
+      memcpy(dst, src, bytes);
+    }
+    return;
+  }
+}
+
+/* Parse a metadata-only directory using its EXIF or GPS tag namespace. */
+static void td_parse_metadata_ifd(tinydng_context* ctx, const td_reader* r,
+                                  uint64_t off, tinydng_image_info* img,
+                                  uint32_t ifd_index, int gps,
+                                  tinydng_error* err) {
   uint64_t num_entries = 0;
   uint64_t entries_start;
   uint64_t entry_stride = r->bigtiff ? 20u : 12u;
@@ -683,6 +732,7 @@ static void td_parse_metadata_ifd(tinydng_context *ctx, const td_reader *r,
     if (!tbl) {
       return;
     }
+    if (gps) img->has_gps = 1;
     for (i = 0; i < num_entries; i++) {
       td_entry e;
       uint64_t delta, pos;
@@ -692,6 +742,10 @@ static void td_parse_metadata_ifd(tinydng_context *ctx, const td_reader *r,
       }
       if (!td_parse_entry_row(r, tbl + i * entry_stride, pos, &e) ||
           e.type_size == 0u) {
+        continue;
+      }
+      if (gps) {
+        td_read_gps_field(r, &e, &img->gps);
         continue;
       }
       /* Don't follow nested IFD pointers from here (avoid recursion). */
@@ -872,10 +926,12 @@ static tinydng_status td_parse_ifd(tinydng_context *ctx, const td_reader *r,
       case TD_TAG_NEW_SUBFILE_TYPE:
         (void)td_read_scalar_uint(r, &e, &b->new_subfile_type);
         break;
+      case TD_TAG_GPS_IFD:
       case TD_TAG_EXIF_IFD: {
-        uint64_t exif_off;
-        if (td_read_scalar_uint64(r, &e, &exif_off)) {
-          td_parse_metadata_ifd(ctx, r, exif_off, img, ifd_index, err);
+        uint64_t metadata_off;
+        if (td_read_scalar_uint64(r, &e, &metadata_off)) {
+          td_parse_metadata_ifd(ctx, r, metadata_off, img, ifd_index,
+                                e.tag == TD_TAG_GPS_IFD, err);
         }
         break;
       }

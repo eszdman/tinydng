@@ -314,6 +314,26 @@ typedef struct tinydng_video_metadata {
   int32_t frame_rate_num, frame_rate_den;
 } tinydng_video_metadata;
 
+typedef struct tinydng_urational {
+  uint32_t numerator, denominator;
+} tinydng_urational;
+
+/* EXIF GPS IFD. Zero-initialize before use. A zero denominator omits an
+   optional rational. Coordinates are degrees, minutes, seconds, with all
+   three denominators set (including for zero minutes/seconds). */
+typedef struct tinydng_gps_metadata {
+  uint8_t version[4];                     /* defaults to 2.3.0.0 on write */
+  char latitude_ref[2], longitude_ref[2]; /* N/S, E/W */
+  tinydng_urational latitude[3], longitude[3];
+  uint8_t altitude_ref;                    /* 0 above sea level, 1 below */
+  tinydng_urational altitude;              /* metres */
+  tinydng_urational timestamp[3];          /* UTC hours, minutes, seconds */
+  char datestamp[11];                      /* YYYY:MM:DD */
+  tinydng_urational dop, horizontal_error; /* horizontal error in metres */
+  char speed_ref[2], track_ref[2], direction_ref[2]; /* K/M/N, T/M, T/M */
+  tinydng_urational speed, track, direction;
+} tinydng_gps_metadata;
+
 typedef struct tinydng_image_info {
   /* container geometry */
   uint32_t width, height;
@@ -341,6 +361,8 @@ typedef struct tinydng_image_info {
   uint8_t *xmp_packet; /* tag 700, owned by the document, no trailing NUL */
   size_t xmp_size;
   tinydng_video_metadata video;
+  tinydng_gps_metadata gps;
+  uint8_t has_gps;
 } tinydng_image_info;
 
 /* ------------------------------------------------------------------ */
@@ -727,6 +749,7 @@ typedef struct tinydng_write_image {
   uint32_t xmp_size;
   const tinydng_video_metadata* video;
   const tinydng_camera_metadata* camera;
+  const tinydng_gps_metadata* gps; /* NULL omits the GPS IFD */
 } tinydng_write_image;
 
 /* Serialize `img` to an in-memory TIFF/DNG buffer (allocated via ctx;

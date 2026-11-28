@@ -207,6 +207,26 @@ int main(void) {
 }
 ```
 
+### GPS metadata
+
+Set `img.gps` before writing to include an EXIF GPS directory. Supply latitude
+and longitude as unsigned degrees, minutes and seconds with hemisphere references.
+Use a denominator of 1 for a measured zero. A zero-initialized optional rational
+is omitted.
+
+```c
+tinydng_gps_metadata gps = {
+    .latitude_ref = "S", .latitude = {{33, 1}, {51, 1}, {15, 1}},
+    .longitude_ref = "W", .longitude = {{70, 1}, {40, 1}, {30, 1}},
+    .altitude_ref = 1, .altitude = {25, 2},  /* 12.5 m below sea level */
+    .timestamp = {{1, 1}, {2, 1}, {3456, 1000}}, .datestamp = "2026:11:28"
+};
+img.gps = &gps;
+```
+
+On read, check `tinydng_image_info.has_gps` and access the fields through
+`tinydng_image_info.gps`.
+
 ### Writing PSD/PSB
 
 ```c

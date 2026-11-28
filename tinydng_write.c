@@ -1255,6 +1255,72 @@ static tinydng_status td_writer_emit_ifd(const td_writer *w,
   return TINYDNG_OK;
 }
 
+/* GPS is a metadata directory, never an image in the next-IFD chain.
+   Emit it just after the header, before the first strip/tile. */
+static tinydng_status td_write_gps(tinydng_writer* w,
+                                   const tinydng_gps_metadata* gps,
+                                   tinydng_error* err) {
+  td_writer dir = {0};
+  uint8_t extras[256] = {0};
+  dir.big_endian = w->big_endian;
+  dir.bigtiff = w->bigtiff;
+  dir.extras = extras;
+  dir.extras_cap = sizeof(extras);
+
+  for (const td_gps_field* f = td_gps_fields; f->type; ++f) {
+    const uint8_t* src = (const uint8_t*)gps + f->offset;
+    size_t bytes = f->count;
+    uint8_t encoded[24];
+    if (f->type == TD_TYPE_RATIONAL) {
+      const tinydng_urational* v = (const tinydng_urational*)src;
+      int present = 0;
+      for (size_t j = 0; j < f->count; ++j) {
+        present += v[j].denominator != 0;
+        td_put32(encoded + j * 8, v[j].numerator, dir.big_endian);
+        td_put32(encoded + j * 8 + 4, v[j].denominator, dir.big_endian);
+      }
+      if (!present) continue;
+      if (present != f->count) goto invalid;
+      src = encoded;
+      bytes *= 8;
+    } else if (f->type == TD_TYPE_ASCII) {
+      if (!src[0]) continue;
+      if (src[bytes - 1] || memchr(src, 0, bytes - 1)) goto invalid;
+    } else if (f->tag == 0 && !gps->version[0]) {
+      static const uint8_t version[] = {2, 3, 0, 0};
+      src = version;
+    } else if (f->tag == 5 && !gps->altitude.denominator) {
+      continue;
+    }
+    td_add(&dir, f->tag, f->type, f->count, src, bytes);
+  }
+  if (dir.failed) {
+    td_set_error(err, TINYDNG_E_INTERNAL, TINYDNG_STAGE_WRITE, 0,
+                 TD_TAG_GPS_IFD, 0, "GPS directory exceeds writer capacity");
+    return TINYDNG_E_INTERNAL;
+  }
+
+  /* All tags were added in ascending order, matching the extras layout. */
+  uint64_t off = w->data_pos;
+  size_t table_bytes =
+      w->bigtiff ? 16 + 20 * dir.entry_count : 6 + 12 * dir.entry_count;
+  size_t align = w->bigtiff ? 8 : 2;
+  uint64_t base = off + (table_bytes + align - 1) / align * align;
+  tinydng_status st = td_writer_emit_ifd(&dir, &w->sink, off, base, err);
+  if (st != TINYDNG_OK) return st;
+  if (dir.extras_len &&
+      w->sink.write(&w->sink, base, extras, dir.extras_len) != dir.extras_len)
+    return td_wio_err(&w->sink, base, err);
+  w->data_pos = base + dir.extras_len;
+  return TINYDNG_OK;
+
+invalid:
+  td_set_error(err, TINYDNG_E_INVALID_ARG, TINYDNG_STAGE_WRITE, 0,
+               TD_TAG_GPS_IFD, 0,
+               "incomplete GPS rational or invalid GPS string");
+  return TINYDNG_E_INVALID_ARG;
+}
+
 static tinydng_status td_writer_put_header(tinydng_write_io *sink, int be,
                                            int bigtiff, uint64_t ifd_off,
                                            tinydng_error *err) {
@@ -1502,6 +1568,16 @@ tinydng_status tinydng_writer_create(tinydng_context *ctx,
   }
 
   if (meta->camera) td_add_camera(&w->w, meta->camera);
+  w->data_pos = w->bigtiff ? 16u : 8u;
+  if (meta->gps) {
+    if (w->bigtiff) {
+      uint8_t offset[8];
+      td_put64(offset, w->data_pos, be);
+      td_add(&w->w, TD_TAG_GPS_IFD, TD_TYPE_IFD8, 1, offset, 8);
+    } else {
+      td_add_long(&w->w, TD_TAG_GPS_IFD, (uint32_t)w->data_pos);
+    }
+  }
   if (meta->video) {
     if (meta->video->has_timecode)
       td_add_bytes(&w->w, TD_TAG_TIME_CODES, meta->video->timecode, 8);
@@ -1713,6 +1789,7 @@ tinydng_status tinydng_writer_create(tinydng_context *ctx,
 
   /* Header placeholder; the IFD offset is patched at finish. */
   st = td_writer_put_header(&w->sink, be, w->bigtiff, 0, err);
+  if (st == TINYDNG_OK && meta->gps) st = td_write_gps(w, meta->gps, err);
   if (st != TINYDNG_OK) {
     td_ctx_free(ctx, w->w.extras);
     td_ctx_free(ctx, w->segs);
@@ -1735,7 +1812,6 @@ tinydng_status tinydng_writer_create(tinydng_context *ctx,
       return TINYDNG_E_OOM;
     }
   }
-  w->data_pos = w->bigtiff ? 16u : 8u;
   *out = w;
   return TINYDNG_OK;
 }
