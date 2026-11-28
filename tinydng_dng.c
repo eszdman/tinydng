@@ -439,6 +439,22 @@ int td_dng_handle_tag(tinydng_context *ctx, const td_reader *r,
   (void)ifd_index;
 
   switch (tag) {
+    case TD_TAG_TIME_CODES:
+      if (type == TD_TYPE_BYTE && count == 8) {
+        uint8_t* tc = img->video.timecode;
+        const uint8_t* v = td_bulk_span_view(r, data_off, 8, tc, 8);
+        if (v) {
+          if (v != tc) memcpy(tc, v, 8);
+          img->video.has_timecode = 1;
+        }
+      }
+      break;
+    case TD_TAG_FRAME_RATE:
+      if (type == TD_TYPE_SRATIONAL && count == 1) {
+        td_r_i32(r, data_off, &img->video.frame_rate_num);
+        td_r_i32(r, data_off + 4, &img->video.frame_rate_den);
+      }
+      break;
     case TD_TAG_XML_PACKET: {
       uint8_t *packet;
       const uint8_t *view;

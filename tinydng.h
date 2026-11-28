@@ -306,6 +306,14 @@ typedef struct tinydng_segment {
   tinydng_segment_kind kind;
 } tinydng_segment;
 
+/* CinemaDNG TimeCodes is an 8-byte SMPTE timecode. FrameRate is an exact
+   signed rational. A zero denominator omits FrameRate. */
+typedef struct tinydng_video_metadata {
+  uint8_t has_timecode;
+  uint8_t timecode[8];
+  int32_t frame_rate_num, frame_rate_den;
+} tinydng_video_metadata;
+
 typedef struct tinydng_image_info {
   /* container geometry */
   uint32_t width, height;
@@ -332,6 +340,7 @@ typedef struct tinydng_image_info {
   size_t custom_field_count;
   uint8_t *xmp_packet; /* tag 700, owned by the document, no trailing NUL */
   size_t xmp_size;
+  tinydng_video_metadata video;
 } tinydng_image_info;
 
 /* ------------------------------------------------------------------ */
@@ -692,10 +701,22 @@ typedef struct tinydng_write_options {
   uint16_t compression; /* 0/1 none, 5 LZW, 7 lossless JPEG, 32773 PackBits */
 } tinydng_write_options;
 
+typedef struct tinydng_camera_metadata {
+  const char *make, *model, *unique_model, *software, *description, *datetime;
+  const uint8_t* exif_version; /* four bytes */
+  uint16_t orientation, iso, resolution_unit;
+  double exposure_seconds, f_number, focal_length_mm, resolution;
+  uint16_t black_repeat_dim[2];
+  const double *color_matrix2, *forward_matrix1, *forward_matrix2;
+  const double* camera_calibration2; /* each matrix has nine elements */
+  const double* as_shot_white_xy;    /* two elements */
+} tinydng_camera_metadata;
+
 typedef struct tinydng_write_image {
   uint32_t width, height;
   uint16_t samples_per_pixel;
-  uint16_t bits_per_sample; /* 8/16/32                                 */
+  uint16_t bits_per_sample; /* 8/16/32 or packed 10/12/14, MSB-first, each row
+                               byte-aligned */
   uint16_t sample_format;   /* tinydng_sample_format; 0 => UINT        */
   uint16_t photometric;     /* 0 => auto (CFA/RGB/MINISBLACK)          */
   const uint8_t *data;      /* row-major, chunky, host byte order      */
@@ -704,6 +725,8 @@ typedef struct tinydng_write_image {
   const tinydng_raw_info *raw; /* optional DNG metadata */
   const uint8_t *xmp_packet; /* serialized UTF-8 packet; zero length omits the tag */
   uint32_t xmp_size;
+  const tinydng_video_metadata* video;
+  const tinydng_camera_metadata* camera;
 } tinydng_write_image;
 
 /* Serialize `img` to an in-memory TIFF/DNG buffer (allocated via ctx;
@@ -713,6 +736,16 @@ tinydng_status tinydng_write_memory(tinydng_context *ctx,
                                     const tinydng_write_options *opts,
                                     uint8_t **out_data, size_t *out_size,
                                     tinydng_error *err);
+typedef struct tinydng_write_layout {
+  size_t strip_offset, strip_bytes;
+  size_t timecode_offset; /* zero when TimeCodes is absent */
+} tinydng_write_layout;
+
+/* Return absolute byte positions in the finished buffer on success. */
+tinydng_status tinydng_write_memory_with_layout(
+    tinydng_context* ctx, const tinydng_write_image* img,
+    const tinydng_write_options* opts, uint8_t** out_data, size_t* out_size,
+    tinydng_write_layout* layout, tinydng_error* err);
 tinydng_status tinydng_write_file(tinydng_context *ctx, const char *path,
                                   const tinydng_write_image *img,
                                   const tinydng_write_options *opts,

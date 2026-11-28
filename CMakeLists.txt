@@ -32,7 +32,7 @@ add_library(tinydng STATIC
   ${TINYDNG_V3_CORE_SRCS}
   ${TINYDNG_V3_VENDOR_SRCS}
   ${TINYDNG_V3_CODEC_SRCS})
-target_include_directories(tinydng PUBLIC ${CMAKE_SOURCE_DIR})
+target_include_directories(tinydng PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_features(tinydng PUBLIC c_std_11)
 
 # Multi-threaded segment decode uses pthreads (POSIX) / Win32 threads. Link the
@@ -64,6 +64,10 @@ endif()
 # Instrument the library itself, not only the test executables. Keeping the
 # sanitizer flags on consumers as well ensures the required runtimes are linked.
 add_sanitizers(tinydng)
+
+if(NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
+  return()
+endif()
 
 # ----------------------------------------------------------------------
 # Smoke test

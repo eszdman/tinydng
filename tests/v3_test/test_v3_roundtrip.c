@@ -334,6 +334,68 @@ static int roundtrip_bigtiff(tinydng_context *ctx, const char *name,
   return rc;
 }
 
+/* The video recorder patches a copy of the template using returned positions.
+ */
+static void test_video_layout(tinydng_context* ctx, int be, int bigtiff) {
+  uint8_t pixels[8] = {0}; /* 3 x 2 ten-bit samples, padded at each row end */
+  const uint8_t next[] = {0, 0x10, 0x08, 0x0c, 0xff, 0xc0, 0, 0};
+  tinydng_video_metadata video = {1, {0}, 30000, 1001};
+  const uint8_t xmp[] = "<xmp/>";
+  tinydng_write_image img = {0};
+  tinydng_write_options opts = {0};
+  tinydng_write_layout layout = {0};
+  tinydng_error err;
+  uint8_t* buf = NULL;
+  size_t size = 0;
+  img.width = 3;
+  img.height = 2;
+  img.bits_per_sample = 10;
+  img.data = pixels;
+  img.data_size = sizeof(pixels);
+  img.video = &video;
+  img.xmp_packet = xmp;
+  img.xmp_size = sizeof(xmp) - 1;
+  opts.big_endian = be;
+  opts.bigtiff = bigtiff;
+  tinydng_status st = tinydng_write_memory_with_layout(ctx, &img, &opts, &buf,
+                                                       &size, &layout, &err);
+  CHECK(st == TINYDNG_OK, "video template: %s", err.message);
+  if (!buf) return;
+  CHECK(layout.strip_bytes == sizeof(next) &&
+            layout.strip_offset <= size - sizeof(next) &&
+            layout.timecode_offset > 0 && layout.timecode_offset <= size - 8,
+        "video offsets");
+  if (layout.strip_offset <= size - sizeof(next) &&
+      layout.timecode_offset <= size - 8) {
+    memcpy(buf + layout.strip_offset, next, sizeof(next));
+    buf[layout.timecode_offset] = 0x23;
+    tinydng_document* doc = NULL;
+    st = tinydng_open_memory(ctx, buf, size, NULL, &doc, &err);
+    CHECK(st == TINYDNG_OK, "video reopen: %s", err.message);
+    if (doc) {
+      const tinydng_image_info* im = tinydng_image_get(doc, 0);
+      CHECK(im && im->video.has_timecode && im->video.timecode[0] == 0x23 &&
+                im->video.frame_rate_num == 30000 &&
+                im->video.frame_rate_den == 1001,
+            "CinemaDNG timecode and frame rate");
+      CHECK(im && im->xmp_size == sizeof(xmp) - 1 &&
+                !memcmp(im->xmp_packet, xmp, im->xmp_size),
+            "XMP preserved after replacing frame");
+      tinydng_pixels px;
+      if (tinydng_decode_image(ctx, doc, 0, NULL, &px, &err) == TINYDNG_OK) {
+        const uint16_t expected[] = {0, 256, 515, 1023, 0, 0};
+        CHECK(px.size == sizeof(expected) &&
+                  !memcmp(px.data, expected, sizeof(expected)),
+              "packed video scanlines");
+        tinydng_pixels_free(ctx, &px);
+      } else
+        CHECK(0, "video pixel decode: %s", err.message);
+      tinydng_document_destroy(ctx, doc);
+    }
+  }
+  tinydng_buffer_free(ctx, buf);
+}
+
 int main(void) {
   tinydng_context *ctx = tinydng_context_create(NULL, NULL);
   if (!ctx) {
@@ -359,6 +421,8 @@ int main(void) {
             49, 0, 1);
   printf("== DNG metadata ==\n");
   test_dng_metadata(ctx);
+  for (int be = 0; be <= 1; ++be)
+    for (int big = 0; big <= 1; ++big) test_video_layout(ctx, be, big);
   printf("== region/segment ==\n");
   test_region_segment(ctx);
   printf("== BigTIFF roundtrips ==\n");

@@ -26,7 +26,7 @@
 #define TD_PHOTO_RGB 2u
 #define TD_PHOTO_CFA 32803u
 
-#define TD_WMAX_ENTRIES 48
+#define TD_WMAX_ENTRIES 80
 #define TD_WMAX_EXTRAS (256u * 1024u)
 
 static void* tdw_lj92_ctx_alloc(void* user, size_t size) {
@@ -681,6 +681,109 @@ static void td_add_reserved(td_writer *w, uint16_t tag, uint16_t type,
   memset(e->value, 0, 8);
 }
 
+static void td_add_ascii(td_writer* w, uint16_t tag, const char* s) {
+  if (s && *s) {
+    size_t len = strlen(s) + 1;
+    td_add(w, tag, TD_TYPE_ASCII, len, (const uint8_t*)s, len);
+  }
+}
+
+static void td_add_camera(td_writer* w, const tinydng_camera_metadata* c) {
+  td_add_ascii(w, TD_TAG_MAKE, c->make);
+  td_add_ascii(w, TD_TAG_MODEL, c->model);
+  td_add_ascii(w, TD_TAG_UNIQUE_CAMERA_MODEL, c->unique_model);
+  td_add_ascii(w, TD_TAG_SOFTWARE, c->software);
+  td_add_ascii(w, TD_TAG_IMAGEDESCRIPTION, c->description);
+  td_add_ascii(w, TD_TAG_DATETIME, c->datetime);
+  if (c->exif_version)
+    td_add(w, TD_TAG_EXIF_VERSION, TD_TYPE_UNDEFINED, 4, c->exif_version, 4);
+  if (c->orientation) td_add_short(w, TD_TAG_ORIENTATION, c->orientation);
+  if (c->iso) td_add_short(w, TD_TAG_ISO_SPEED_RATINGS, c->iso);
+  if (c->exposure_seconds > 0)
+    td_add_rationals(w, TD_TAG_EXPOSURE_TIME, &c->exposure_seconds, 1);
+  if (c->f_number > 0) td_add_rationals(w, TD_TAG_F_NUMBER, &c->f_number, 1);
+  if (c->focal_length_mm > 0)
+    td_add_rationals(w, TD_TAG_FOCAL_LENGTH, &c->focal_length_mm, 1);
+  if (c->resolution > 0) {
+    td_add_rationals(w, TD_TAG_X_RESOLUTION, &c->resolution, 1);
+    td_add_rationals(w, TD_TAG_Y_RESOLUTION, &c->resolution, 1);
+    td_add_short(w, TD_TAG_RESOLUTION_UNIT, c->resolution_unit);
+  }
+  if (c->color_matrix2)
+    td_add_srationals(w, TD_TAG_COLOR_MATRIX2, c->color_matrix2, 9);
+  if (c->forward_matrix1)
+    td_add_srationals(w, TD_TAG_FORWARD_MATRIX1, c->forward_matrix1, 9);
+  if (c->forward_matrix2)
+    td_add_srationals(w, TD_TAG_FORWARD_MATRIX2, c->forward_matrix2, 9);
+  if (c->camera_calibration2)
+    td_add_srationals(w, TD_TAG_CAMERA_CALIBRATION2, c->camera_calibration2, 9);
+  if (c->as_shot_white_xy) td_add_rationals(w, TD_TAG_AS_SHOT_WHITE_XY, c->as_shot_white_xy, 2);
+}
+
+static void td_put_double(uint8_t* p, double value, int be) {
+  uint64_t bits;
+  memcpy(&bits, &value, sizeof(bits));
+  td_put64(p, bits, be);
+}
+
+/* OpcodeList2 uses big-endian values even in little-endian TIFFs. */
+static int td_gainmap_bytes(const tinydng_raw_info* raw, size_t* length) {
+  size_t total = 4;
+  if (!raw->gainmaps || raw->gainmap_count > UINT32_MAX) return 0;
+  for (size_t i = 0; i < raw->gainmap_count; ++i) {
+    const tinydng_gainmap* g = &raw->gainmaps[i];
+    size_t samples, bytes;
+    if (!g->pixels ||
+        !td_safe_mul_size(g->map_points_v, g->map_points_h, &samples) ||
+        !td_safe_mul_size(samples, g->map_planes, &samples) || !samples ||
+        samples != g->pixel_count || !td_safe_mul_size(samples, 4, &bytes) ||
+        !td_safe_add_size(bytes, 92, &bytes) ||
+        !td_safe_add_size(total, bytes, &total) || total > UINT32_MAX)
+      return 0;
+  }
+  *length = total;
+  return 1;
+}
+
+static void td_add_gainmaps(td_writer* w, const tinydng_raw_info* raw,
+                            size_t bytes) {
+  uint8_t* p = td_reserve(w, bytes);
+  if (!p) return;
+  td_add_reserved(w, TD_TAG_OPCODE_LIST2, TD_TYPE_UNDEFINED, bytes, p, bytes);
+  td_put32(p, (uint32_t)raw->gainmap_count, 1);
+  p += 4;
+  for (size_t i = 0; i < raw->gainmap_count; ++i) {
+    const tinydng_gainmap* g = &raw->gainmaps[i];
+    uint32_t words[] = {9,
+                        0x01030000,
+                        1,
+                        (uint32_t)(76 + 4 * g->pixel_count),
+                        g->top,
+                        g->left,
+                        g->bottom,
+                        g->right,
+                        g->plane,
+                        g->planes,
+                        g->row_pitch,
+                        g->col_pitch,
+                        g->map_points_v,
+                        g->map_points_h};
+    for (size_t j = 0; j < sizeof(words) / sizeof(words[0]); ++j, p += 4)
+      td_put32(p, words[j], 1);
+    td_put_double(p, g->map_spacing_v, 1);
+    td_put_double(p + 8, g->map_spacing_h, 1);
+    td_put_double(p + 16, g->map_origin_v, 1);
+    td_put_double(p + 24, g->map_origin_h, 1);
+    td_put32(p + 32, g->map_planes, 1);
+    p += 36;
+    for (size_t j = 0; j < g->pixel_count; ++j, p += 4) {
+      uint32_t bits;
+      memcpy(&bits, &g->pixels[j], sizeof(bits));
+      td_put32(p, bits, 1);
+    }
+  }
+}
+
 typedef struct td_writer_seg {
   uint64_t offset;   /* absolute payload offset in the stream */
   uint64_t byte_count;
@@ -807,6 +910,13 @@ static long td_packbits_encode(const uint8_t *in, size_t in_len, uint8_t *out,
   return (long)op;
 }
 
+/* Sub-byte samples arrive packed, with each scanline rounded up to a byte. */
+static int td_payload_size(uint32_t width, uint32_t height, uint16_t spp,
+                           uint16_t bps, size_t* bytes) {
+  uint64_t row = ((uint64_t)width * spp * bps + 7u) / 8u;
+  return row <= SIZE_MAX && td_safe_mul_size((size_t)row, height, bytes);
+}
+
 /* Encode one tile/strip payload and write it at absolute `at`. Returns the
    encoded length via *out_len. `pw`/`ph` are the (edge-cropped) payload
    dims. */
@@ -820,9 +930,7 @@ static tinydng_status td_writer_put_payload(tinydng_writer *w,
   size_t n_samples;
   int need_swap = (sb > 1u) && (w->big_endian != tdw_host_big());
 
-  if (!td_safe_mul_size((size_t)pw, (size_t)ph, &data_size) ||
-      !td_safe_mul_size(data_size, (size_t)w->spp, &data_size) ||
-      !td_safe_mul_size(data_size, sb, &data_size)) {
+  if (!td_payload_size(pw, ph, w->spp, w->bps, &data_size)) {
     td_set_error(err, TINYDNG_E_BOUNDS, TINYDNG_STAGE_WRITE, 0, 0, at,
                  "payload size overflow");
     return TINYDNG_E_BOUNDS;
@@ -1200,6 +1308,20 @@ tinydng_status tinydng_writer_create(tinydng_context *ctx,
     return TINYDNG_E_INVALID_ARG;
   }
   *out = NULL;
+  size_t map_bytes = 0, table_bytes = 0;
+  const tinydng_raw_info* raw_meta = opts && opts->as_dng ? meta->raw : NULL;
+  if (raw_meta &&
+      ((raw_meta->gainmap_count && !td_gainmap_bytes(raw_meta, &map_bytes)) ||
+       (raw_meta->linearization_table_count &&
+        (!raw_meta->linearization_table ||
+         raw_meta->linearization_table_count > 65536 ||
+         !td_safe_mul_size(raw_meta->linearization_table_count, 2,
+                           &table_bytes))) ||
+       raw_meta->noise_profile_count > 8)) {
+    td_set_error(err, TINYDNG_E_INVALID_ARG, TINYDNG_STAGE_WRITE, 0, 0, 0,
+                 "invalid DNG metadata array");
+    return TINYDNG_E_INVALID_ARG;
+  }
   if (meta->xmp_size && !meta->xmp_packet) {
     td_set_error(err, TINYDNG_E_INVALID_ARG, TINYDNG_STAGE_WRITE, 0, TD_TAG_XML_PACKET,
                  0, "missing XMP packet");
@@ -1208,9 +1330,13 @@ tinydng_status tinydng_writer_create(tinydng_context *ctx,
   spp = meta->samples_per_pixel ? meta->samples_per_pixel : 1u;
   bps = meta->bits_per_sample ? meta->bits_per_sample : 8u;
   sfmt = meta->sample_format ? meta->sample_format : TINYDNG_SAMPLEFORMAT_UINT;
-  if (bps != 8u && bps != 16u && bps != 32u) {
+  if (bps != 8u && bps != 16u && bps != 32u &&
+      !((bps == 10 || bps == 12 || bps == 14) &&
+        (!tiling || !tiling->tile_width) &&
+        (!opts || opts->compression <= 1))) {
     td_set_error(err, TINYDNG_E_UNSUPPORTED, TINYDNG_STAGE_WRITE, 0, 0, 0,
-                 "writer supports 8/16/32-bit only (got %u)", (unsigned)bps);
+                 "unsupported bit depth or packed strip configuration (%u bps)",
+                 (unsigned)bps);
     return TINYDNG_E_UNSUPPORTED;
   }
   if (meta->width == 0u || meta->height == 0u || spp == 0u) {
@@ -1355,11 +1481,13 @@ tinydng_status tinydng_writer_create(tinydng_context *ctx,
   w->w.big_endian = be;
   w->w.bigtiff = w->bigtiff;
   w->w.extras_cap = w->bigtiff ? (4u * 1024u * 1024u) : TD_WMAX_EXTRAS;
-  if (!td_safe_add_size(w->w.extras_cap, meta->xmp_size, &w->w.extras_cap)) {
+  if (!td_safe_add_size(w->w.extras_cap, meta->xmp_size, &w->w.extras_cap) ||
+      !td_safe_add_size(w->w.extras_cap, map_bytes, &w->w.extras_cap) ||
+      !td_safe_add_size(w->w.extras_cap, table_bytes, &w->w.extras_cap)) {
     td_ctx_free(ctx, w->segs);
     td_ctx_free(ctx, w);
-    td_set_error(err, TINYDNG_E_BOUNDS, TINYDNG_STAGE_WRITE, 0, TD_TAG_XML_PACKET,
-                 0, "XMP packet size overflow");
+    td_set_error(err, TINYDNG_E_BOUNDS, TINYDNG_STAGE_WRITE, 0,
+                 TD_TAG_XML_PACKET, 0, "metadata size overflow");
     return TINYDNG_E_BOUNDS;
   }
   w->w.extras = (uint8_t *)td_ctx_alloc(ctx, w->w.extras_cap, err);
@@ -1371,6 +1499,18 @@ tinydng_status tinydng_writer_create(tinydng_context *ctx,
 
   if (meta->xmp_size) {
     td_add_bytes(&w->w, TD_TAG_XML_PACKET, meta->xmp_packet, meta->xmp_size);
+  }
+
+  if (meta->camera) td_add_camera(&w->w, meta->camera);
+  if (meta->video) {
+    if (meta->video->has_timecode)
+      td_add_bytes(&w->w, TD_TAG_TIME_CODES, meta->video->timecode, 8);
+    if (meta->video->frame_rate_den) {
+      uint8_t rational[8];
+      td_put32(rational, (uint32_t)meta->video->frame_rate_num, be);
+      td_put32(rational + 4, (uint32_t)meta->video->frame_rate_den, be);
+      td_add(&w->w, TD_TAG_FRAME_RATE, TD_TYPE_SRATIONAL, 1, rational, 8);
+    }
   }
 
   /* --- core TIFF tags --- */
@@ -1481,6 +1621,39 @@ tinydng_status tinydng_writer_create(tinydng_context *ctx,
       }
     }
     if (raw) {
+      if (raw->has_active_area)
+        td_add_longs(&w->w, TD_TAG_ACTIVE_AREA, raw->active_area, 4);
+      if (raw->camera_calibration_present)
+        td_add_srationals(&w->w, TD_TAG_CAMERA_CALIBRATION1,
+                          raw->camera_calibration1, 9);
+      if (raw->has_analog_balance)
+        td_add_rationals(&w->w, TD_TAG_ANALOG_BALANCE, raw->analog_balance, 3);
+      if (raw->calibration_illuminant2)
+        td_add_short(&w->w, TD_TAG_CALIBRATION_ILLUMINANT2,
+                     raw->calibration_illuminant2);
+      if (table_bytes) {
+        if (table_bytes <= 8) {
+          td_add_shorts(&w->w, TD_TAG_LINEARIZATION_TABLE,
+                        raw->linearization_table,
+                        (uint32_t)raw->linearization_table_count);
+        } else {
+          uint8_t* table = td_reserve(&w->w, table_bytes);
+          if (table) {
+            for (size_t k = 0; k < raw->linearization_table_count; ++k)
+              td_put16(table + 2 * k, raw->linearization_table[k], be);
+            td_add_reserved(&w->w, TD_TAG_LINEARIZATION_TABLE, TD_TYPE_SHORT,
+                            raw->linearization_table_count, table, table_bytes);
+          }
+        }
+      }
+      if (map_bytes) td_add_gainmaps(&w->w, raw, map_bytes);
+      if (raw->noise_profile_count) {
+        uint8_t noise[64];
+        for (size_t k = 0; k < raw->noise_profile_count; ++k)
+          td_put_double(noise + k * 8, raw->noise_profile[k], be);
+        td_add(&w->w, TD_TAG_NOISE_PROFILE, TD_TYPE_DOUBLE,
+               raw->noise_profile_count, noise, raw->noise_profile_count * 8u);
+      }
       if (raw->has_dng_version) {
         td_add_bytes(&w->w, TD_TAG_DNG_VERSION, raw->dng_version, 4);
       } else {
@@ -1490,6 +1663,16 @@ tinydng_status tinydng_writer_create(tinydng_context *ctx,
       if (raw->black_level_present) {
         uint32_t bl[4];
         uint32_t k, n = (cfa && cfa->pattern_size) ? 1u : spp;
+        if (meta->camera && meta->camera->black_repeat_dim[0] &&
+            meta->camera->black_repeat_dim[1]) {
+          const uint16_t* dim = meta->camera->black_repeat_dim;
+          if ((uint64_t)dim[0] * dim[1] * spp > 4u) {
+            w->w.failed = 1;
+          } else {
+            td_add_shorts(&w->w, TD_TAG_BLACK_LEVEL_REPEAT_DIM, dim, 2);
+            n = (uint32_t)dim[0] * dim[1] * spp;
+          }
+        }
         if (n > 4u) {
           n = 4u;
         }
@@ -1764,7 +1947,9 @@ static tinydng_status td_writer_relayout_extras(tinydng_writer *w,
   return TINYDNG_OK;
 }
 
-tinydng_status tinydng_writer_finish(tinydng_writer *w, tinydng_error *err) {
+static tinydng_status td_writer_finish(tinydng_writer* w,
+                                       tinydng_write_layout* layout,
+                                       tinydng_error* err) {
   uint64_t extras_base, ifd_off;
   tinydng_status st = TINYDNG_OK;
   uint32_t i;
@@ -1818,6 +2003,19 @@ tinydng_status tinydng_writer_finish(tinydng_writer *w, tinydng_error *err) {
     st = TINYDNG_E_BOUNDS;
     goto cleanup;
   }
+  if (layout) {
+    layout->strip_offset = (size_t)w->segs[0].offset;
+    layout->strip_bytes = (size_t)w->segs[0].byte_count;
+    for (i = 0; i < w->w.entry_count; ++i) {
+      const td_wentry* e = &w->w.entries[i];
+      if (e->tag == TD_TAG_TIME_CODES) {
+        /* BigTIFF stores eight bytes inline. Classic TIFF uses extras. */
+        layout->timecode_offset =
+            e->ext_len ? (size_t)extras_base + (size_t)(e->ext - w->w.extras)
+                       : (size_t)ifd_off + 8 + 20 * i + 12;
+      }
+    }
+  }
   st = td_writer_emit_ifd(&w->w, &w->sink, ifd_off, extras_base, err);
   if (st == TINYDNG_OK) {
     st = td_writer_put_header(&w->sink, w->big_endian, w->bigtiff, ifd_off, err);
@@ -1845,6 +2043,10 @@ cleanup:
   return st;
 }
 
+tinydng_status tinydng_writer_finish(tinydng_writer* w, tinydng_error* err) {
+  return td_writer_finish(w, NULL, err);
+}
+
 /* Validate img->data_size against the geometry (parity with the
    pre-writer behavior). */
 static tinydng_status td_write_check_data(const tinydng_write_image *img,
@@ -1852,9 +2054,7 @@ static tinydng_status td_write_check_data(const tinydng_write_image *img,
   uint16_t spp = img->samples_per_pixel ? img->samples_per_pixel : 1u;
   uint16_t bps = img->bits_per_sample ? img->bits_per_sample : 8u;
   size_t expected;
-  if (!td_safe_mul_size((size_t)img->width, (size_t)img->height, &expected) ||
-      !td_safe_mul_size(expected, (size_t)spp, &expected) ||
-      !td_safe_mul_size(expected, (size_t)bps / 8u, &expected)) {
+  if (!td_payload_size(img->width, img->height, spp, bps, &expected)) {
     td_set_error(err, TINYDNG_E_BOUNDS, TINYDNG_STAGE_WRITE, 0, 0, 0,
                  "image size overflow");
     return TINYDNG_E_BOUNDS;
@@ -1872,6 +2072,14 @@ tinydng_status tinydng_write_memory(tinydng_context *ctx,
                                     const tinydng_write_options *opts,
                                     uint8_t **out_data, size_t *out_size,
                                     tinydng_error *err) {
+  return tinydng_write_memory_with_layout(ctx, img, opts, out_data, out_size,
+                                          NULL, err);
+}
+
+tinydng_status tinydng_write_memory_with_layout(
+    tinydng_context* ctx, const tinydng_write_image* img,
+    const tinydng_write_options* opts, uint8_t** out_data, size_t* out_size,
+    tinydng_write_layout* layout, tinydng_error* err) {
   tinydng_writer *w = NULL;
   tinydng_write_io io;
   tinydng_status st;
@@ -1906,12 +2114,14 @@ tinydng_status tinydng_write_memory(tinydng_context *ctx,
     io.close(&io);
     return st;
   }
-  st = tinydng_writer_finish(w, err);
+  tinydng_write_layout result = {0};
+  st = td_writer_finish(w, layout ? &result : NULL, err);
   if (st != TINYDNG_OK) {
     io.close(&io);
     return st;
   }
   st = tinydng_write_io_memory_take(ctx, &io, out_data, out_size, err);
+  if (st == TINYDNG_OK && layout) *layout = result;
   io.close(&io);
   return st;
 }
